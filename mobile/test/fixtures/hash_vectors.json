@@ -1,0 +1,122 @@
+{
+  "_comment": "由 scripts/gen_hash_vectors.py 生成，勿手改。算法：sha256(utf8(text) 或原始字节).hexdigest()[:32]，对应 utils/hash_utils.py。",
+  "algorithm": "sha256-hex-first-32",
+  "vectors": [
+    {
+      "name": "empty",
+      "kind": "text",
+      "text": "",
+      "expected": "e3b0c44298fc1c149afbf4c8996fb924"
+    },
+    {
+      "name": "ascii",
+      "kind": "text",
+      "text": "hello world",
+      "expected": "b94d27b9934d3e08a52e52d7da7dabfa"
+    },
+    {
+      "name": "chinese",
+      "kind": "text",
+      "text": "共享剪贴板：复制过的东西，再也不用找第二遍。",
+      "expected": "c979b77eba6a945a2a528ebdeb216f0f"
+    },
+    {
+      "name": "emoji_surrogate_pair",
+      "kind": "text",
+      "text": "👍🏽 ok 🎉",
+      "expected": "ca88bb169678fd326349eb94cba93ae0"
+    },
+    {
+      "name": "crlf",
+      "kind": "text",
+      "text": "line1\r\nline2\r\n",
+      "expected": "4ad3ef64dfb83f7a8f789bce6f30cc1f"
+    },
+    {
+      "name": "lf",
+      "kind": "text",
+      "text": "line1\nline2\n",
+      "expected": "2751a3a2f303ad21752038085e2b8c5f"
+    },
+    {
+      "name": "trailing_whitespace",
+      "kind": "text",
+      "text": "text with trailing spaces   \t",
+      "expected": "53c3f412eea282a943f0947d3ecc7757"
+    },
+    {
+      "name": "leading_whitespace",
+      "kind": "text",
+      "text": "   \tleading",
+      "expected": "9d666e1c090bc1c92184dcd41080e085"
+    },
+    {
+      "name": "nfc_e_acute",
+      "kind": "text",
+      "text": "café",
+      "expected": "850f7dc43910ff890f8879c0ed26fe69"
+    },
+    {
+      "name": "nfd_e_acute",
+      "kind": "text",
+      "text": "café",
+      "expected": "81ef060bcd98adc7824eb5c1ada83c32"
+    },
+    {
+      "name": "nul_char",
+      "kind": "text",
+      "text": "a\u0000b",
+      "expected": "59b271ae1bbcb1d31d41929817f4b16f"
+    },
+    {
+      "name": "url",
+      "kind": "text",
+      "text": "https://www.jlike.com/account.html?payment=success&x=1#frag",
+      "expected": "0c7a288faa3a6f4d78648eb7dfe37c38"
+    },
+    {
+      "name": "json",
+      "kind": "text",
+      "text": "{\"k\": \"v\", \"n\": [1, 2, 3]}",
+      "expected": "c4b19bce4563a71fc646dd3aff684c6f"
+    },
+    {
+      "name": "mixed_scripts",
+      "kind": "text",
+      "text": "English 中文 日本語 한국어 العربية עברית",
+      "expected": "af5c711db7240a5853815894d7317b44"
+    },
+    {
+      "name": "repeat_100kb_ascii",
+      "kind": "text_repeat",
+      "unit": "abcdefghij",
+      "repeat": 10000,
+      "expected": "c42e56e9b1236bde39e905b351a6bb4d"
+    },
+    {
+      "name": "repeat_chinese",
+      "kind": "text_repeat",
+      "unit": "剪贴板",
+      "repeat": 5000,
+      "expected": "9678b84b039849bc0f8b6896bf53e5d4"
+    },
+    {
+      "name": "bytes_0_to_255",
+      "kind": "bytes",
+      "base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==",
+      "expected": "40aff2e9d2d8922e47afd4648e696749"
+    },
+    {
+      "name": "bytes_tiny_png",
+      "kind": "bytes",
+      "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+      "expected": "497790947d4666760ce38f3c00e852c7"
+    },
+    {
+      "name": "bytes_single_zero",
+      "kind": "bytes",
+      "base64": "AA==",
+      "expected": "6e340b9cffb37a989ca544e6bb780a2c"
+    }
+  ]
+}

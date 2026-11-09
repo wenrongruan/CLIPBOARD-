@@ -84,6 +84,22 @@ dist\SharedClipboard.exe
 - 用户插件目录：`<config_dir>/plugins/`
 - 冻结包运行时的可执行文件同级 `plugins/`
 
+## 移动端（开发中）
+
+`mobile/` 是 iOS + Android 的 Flutter 工程，复用同一套 `https://www.jlike.com/api/v1` 后端。手机系统不允许后台持续监听剪贴板，所以手机端定位为「云端历史的伴侣」，不做桌面端那种全自动记录。
+
+已实现：邮箱注册/登录/退出、历史列表（分页、服务端搜索）、点击/右滑复制、收藏、删除、验证码识别与一键复制、设备管理。令牌刷新语义对齐桌面端 `core/cloud/http.py`（单飞刷新、仅 GET 在 401 后重放、多进程共用令牌时不误登出）。
+
+尚未实现：图片缩略图与复制、本地缓存与增量同步、iOS 分享扩展、Android 文字选择工具栏/快捷设置磁贴、iOS 键盘扩展、推送，以及账号删除（后端暂无该接口，App Store 上架前必须补）。
+
+```bash
+cd mobile
+flutter analyze && flutter test        # 静态分析 + 全部测试
+flutter build apk --debug              # Android 调试包（iOS 需要完整 Xcode）
+```
+
+桌面端与移动端的内容哈希必须一致（服务端按 `content_hash` 去重）。对照数据由 `scripts/gen_hash_vectors.py` 生成到 `mobile/test/fixtures/hash_vectors.json`，改动 `utils/hash_utils.py` 后需重新生成；`tests/test_hash_vectors.py` 会在数据过期时失败。
+
 ## 测试
 ```bash
 pytest -q

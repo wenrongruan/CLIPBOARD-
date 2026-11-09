@@ -28,6 +28,8 @@
 - 截图热键是第二个全局热键（`settings.screenshot_hotkey`，默认 macOS `<cmd>+<shift>+a`、其他平台 `<ctrl>+<shift>+a`）；macOS 上两个热键各用一个 `MacOSGlobalHotkey` 实例，非 macOS 走 pynput 的 `GlobalHotKeys` dict。热键只在启动时注册，改了要重启。
 - 官网与后端 API 源码在 `website/` 子目录（部署到 `www.jlike.com`）。`website/CLAUDE.md` 有详细说明；客户端里的 `pricing.html` / `account.html` / `privacy.html` 外链都指向同一仓库的前端。
 - 团队邀请的字段约定（v3.5）：客户端 `invite_space_member` body 是 `{email, role}`，后端 `space_invitations` 表永远落库；响应有 `status=added` / `status=invite_pending` 两种，都带 `invitation_url`。客户端 UI 展示并复制此链接，不再发邮件。
+- 移动端是 `mobile/` 下的 Flutter 工程（包名 `com.wenrongruan.sharedclipboard.mobile`），只对接剪贴板/账号/设备接口，v1 不含任何付费/购买入口与相关文案。服务端 refresh token 单次使用，iOS 分享扩展与 Android 入口是独立进程，刷新令牌前后都要重读共享存储，否则会把主 App 踢下线（见 `mobile/lib/data/api/api_client.dart`）。
+- 内容哈希 `sha256(utf8).hexdigest()[:32]` 是桌面端与移动端的去重契约，对照数据见 `mobile/test/fixtures/hash_vectors.json`，由 `scripts/gen_hash_vectors.py` 生成。
 
 ## 文档维护优先级
 
