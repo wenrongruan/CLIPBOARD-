@@ -146,6 +146,19 @@ class AppSettings:
     floating_position: Optional[Tuple[int, int]] = None
     language: str = "zh_CN"
 
+    # 局域网共享。仅存对端公开证书，本机私钥保存在系统钥匙串。
+    lan_enabled: bool = False
+    lan_controller: bool = True
+    lan_mouse: bool = True
+    lan_keyboard: bool = True
+    lan_text: bool = True
+    lan_images: bool = True
+    lan_auto: bool = True
+    lan_edge: str = 'right'
+    lan_address: str = ''
+    lan_peer_cert: str = ''
+    lan_peer_name: str = ''
+
     # 过滤/存储
     save_text: bool = True
     save_images: bool = True
@@ -273,6 +286,17 @@ def _snapshot_from_dict(data: dict) -> Tuple[AppSettings, dict]:
         screenshot_hotkey=_as_str(data.get("screenshot_hotkey"), ""),
         screenshot_copy_to_clipboard=bool(data.get("screenshot_copy_to_clipboard", True)),
         language=_as_str(data.get("language"), "zh_CN"),
+        lan_enabled=data.get("lan_enabled", False) is True,
+        lan_controller=data.get("lan_controller", True) is True,
+        lan_mouse=data.get("lan_mouse", True) is True,
+        lan_keyboard=data.get("lan_keyboard", True) is True,
+        lan_text=data.get("lan_text", True) is True,
+        lan_images=data.get("lan_images", True) is True,
+        lan_auto=data.get("lan_auto", True) is True,
+        lan_edge=_as_str(data.get("lan_edge"), 'right'),
+        lan_address=_as_str(data.get("lan_address"), ''),
+        lan_peer_cert=_as_str(data.get("lan_peer_cert"), ''),
+        lan_peer_name=_as_str(data.get("lan_peer_name"), ''),
         save_text=bool(data.get("save_text", True)),
         save_images=bool(data.get("save_images", True)),
         max_text_length=_as_int(data.get("max_text_length"), 0),
@@ -319,6 +343,17 @@ def _snapshot_to_dict(s: AppSettings, extras: dict) -> dict:
         "screenshot_hotkey": s.screenshot_hotkey,
         "screenshot_copy_to_clipboard": s.screenshot_copy_to_clipboard,
         "language": s.language,
+        "lan_enabled": s.lan_enabled,
+        "lan_controller": s.lan_controller,
+        "lan_mouse": s.lan_mouse,
+        "lan_keyboard": s.lan_keyboard,
+        "lan_text": s.lan_text,
+        "lan_images": s.lan_images,
+        "lan_auto": s.lan_auto,
+        "lan_edge": s.lan_edge,
+        "lan_address": s.lan_address,
+        "lan_peer_cert": s.lan_peer_cert,
+        "lan_peer_name": s.lan_peer_name,
         "save_text": s.save_text,
         "save_images": s.save_images,
         "max_text_length": s.max_text_length,

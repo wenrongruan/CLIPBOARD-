@@ -31,6 +31,7 @@ class AppContext:
         self.db = None
         self.repository = None
         self.clipboard_monitor = None
+        self.lan = None
         self.sync_service = None
         self.cloud_api = None
         self.cloud_sync_service = None
@@ -72,6 +73,8 @@ class AppContext:
         ctx.db = create_database_manager()
         ctx.repository = ClipboardRepository(ctx.db)
         ctx.clipboard_monitor = ClipboardMonitor(ctx.repository)
+        from core.lan.service import LanService
+        ctx.lan = LanService(ctx.clipboard_monitor)
         ctx.sync_service = SyncService(ctx.repository)
 
         # ---------- 云端业务服务（仅登录后装配；保持与 main.py 历史行为一致） ----------
@@ -134,6 +137,11 @@ class AppContext:
             try:
                 # 顺序：monitor → 3 个 sync service → plugin manager → cloud client reset → db
                 # 异常隔离：每个 stop 单独 try，确保后续 teardown 不被前一个失败阻塞。
+                if self.lan:
+                    try:
+                        self.lan.shutdown()
+                    except Exception:
+                        logger.exception("LAN shutdown failed")
                 if self.clipboard_monitor:
                     try:
                         self.clipboard_monitor.stop()

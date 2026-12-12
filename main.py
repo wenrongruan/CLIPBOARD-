@@ -313,6 +313,17 @@ class ClipboardApp:
 
         menu.addSeparator()
 
+        from core.lan.service import SUPPORTED
+        if SUPPORTED:
+            lan = self.ctx.lan
+            self.lan_menu = menu.addMenu(t("lan_title"))
+            self.lan_menu.addAction(t("lan_title") + "…", lambda: self.main_window._show_settings("lan"))
+            self.lan_home = self.lan_menu.addAction(t("lan_home"), lan.home)
+            self.lan_pause = self.lan_menu.addAction(t("lan_pause"), lan.pause)
+            self.lan_disconnect = self.lan_menu.addAction(t("lan_disconnect"), lan.disconnect)
+            self._refresh_lan_menu()
+            menu.addSeparator()
+
         quit_action = QAction(t("quit"), menu)
         quit_action.triggered.connect(self._quit)
         menu.addAction(quit_action)
@@ -322,6 +333,18 @@ class ClipboardApp:
         # 旧菜单延迟丢弃：立即 deleteLater 可能与正在显示的弹出菜单冲突
         if old_menu is not None:
             old_menu.deleteLater()
+
+    def _refresh_lan_menu(self):
+        if not hasattr(self, "lan_menu"):
+            return
+        from ui.settings.lan_tab import status_text
+        lan = self.ctx.lan
+        self.lan_menu.setTitle(t("lan_title") + " · " + status_text(lan))
+        self.tray_icon.setToolTip(t("app_name") + (" · " + status_text(lan) if lan.online else ""))
+        self.lan_home.setEnabled(lan.active)
+        self.lan_pause.setText(t("lan_resume" if lan.paused else "lan_pause"))
+        self.lan_pause.setEnabled(settings().lan_enabled)
+        self.lan_disconnect.setEnabled(settings().lan_enabled)
 
     def _retranslate_tray(self):
         """语言切换后重建托盘菜单（由设置对话框经回调触发）。"""
@@ -380,6 +403,7 @@ class ClipboardApp:
             lambda msg: self._on_runtime_health_warning("clipboard_monitor", msg)
         )
         self.clipboard_monitor.start()
+        ctx.lan.start()
         self.sync_service.start()
         QTimer.singleShot(1500, self._load_plugins_deferred)
         if self.cloud_sync_service:
@@ -1016,6 +1040,7 @@ class ClipboardApp:
         self._quit_wait_warned = False
         self._refresh_optional_services_from_context()
         self.main_window.setEnabled(False)
+        self.ctx.lan.stop()
         for listener in (
             getattr(self, "hotkey_listener", None),
             getattr(self, "screenshot_hotkey_listener", None),

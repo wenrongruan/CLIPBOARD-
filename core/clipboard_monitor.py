@@ -78,6 +78,8 @@ class ClipboardMonitor(QObject):
         self._last_image_hash: Optional[str] = None
         self._last_image_full_hash: Optional[str] = None
         self._monitoring = False
+        self._lan_write = False
+        self._lan_revision = None
         self._add_counter = 0  # 计数器，每 50 次 add 才清理
         self._counter_lock = threading.Lock()  # 保护 _add_counter 在主线程和图片后台线程的并发访问
         self._image_executor = ThreadPoolExecutor(max_workers=1)
@@ -85,6 +87,7 @@ class ClipboardMonitor(QObject):
         self._image_lock = threading.Lock()
         self._pending_image_hashes = set()
         self._image_generation = 0
+        self._image_writes = 0
         self._consecutive_failures = 0
         self._unhealthy_notified = False
         self._signal_connected = False
@@ -154,11 +157,31 @@ class ClipboardMonitor(QObject):
                 self._image_generation += 1
                 self._pending_image_hashes.clear()
 
+    def apply_lan_clipboard(self, value, revision):
+        """主线程写入远端内容，避免触发本地历史和云上传。"""
+        self._lan_write = True
+        try:
+            if isinstance(value, QImage):
+                self._write_image(value)
+            else:
+                self._last_text = value
+                self.clipboard.setText(value)
+            # The OS can convert image formats or line endings after a write.
+            # Suppress that exact OS revision even if its bytes have changed.
+            self._lan_revision = (revision, revision())
+        finally:
+            self._lan_write = False
+
     def _poll_clipboard(self):
-        if not self._monitoring:
+        if self._lan_write or not self._monitoring:
             return
 
         try:
+            if self._lan_revision is not None:
+                revision, received = self._lan_revision
+                if received is not None and received == revision():
+                    return
+                self._lan_revision = None
             mime_data = self.clipboard.mimeData()
             if mime_data is None:
                 self._consecutive_failures = 0
@@ -329,6 +352,7 @@ class ClipboardMonitor(QObject):
         logger.info(f"检测到新图片: {width}x{height}，提交后台处理")
         with self._image_lock:
             generation = self._image_generation
+            writes = self._image_writes
             self._pending_image_hashes.add(full_hash)
         try:
             future = self._image_executor.submit(
@@ -349,7 +373,7 @@ class ClipboardMonitor(QObject):
                 if generation != self._image_generation:
                     return
                 self._pending_image_hashes.discard(full_hash)
-                if succeeded:
+                if succeeded and self._image_writes == writes:
                     self._last_image_hash = fast_hash
                     self._last_image_full_hash = full_hash
 
@@ -530,12 +554,16 @@ class ClipboardMonitor(QObject):
         if isinstance(item, ImageClipboardItem) and item.image_data:
             image = QImage()
             image.loadFromData(item.image_data)
-            # 使用 _fast_image_hash 计算 hash 以匹配 _handle_image 的检测逻辑
+            self._write_image(image)
+            return True
+        return False
+
+    def _write_image(self, image):
+        rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        with self._image_lock:
+            self._image_writes += 1
             self._last_image_hash = self._fast_image_hash(image)
-            rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
             self._last_image_full_hash = compute_content_hash(
                 self._rgba_bytes(rgba, rgba.width(), rgba.height(), rgba.bytesPerLine())
             )
-            self.clipboard.setImage(image)
-            return True
-        return False
+        self.clipboard.setImage(image)

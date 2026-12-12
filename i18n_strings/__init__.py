@@ -12,13 +12,13 @@ load_all() 合并所有子文件,返回最终的三层 dict:lang -> key -> value
 - screenshot 截图 (托盘菜单 / 热键设置 / 权限引导)
 """
 
-from i18n_strings import cloud, main, misc, plugins, screenshot, settings
+from i18n_strings import lan, cloud, main, misc, plugins, screenshot, settings
 
 
 def load_all() -> dict:
     """合并所有领域文件的 STRINGS,返回 dict[lang][key] -> value。"""
     merged: dict = {}
-    for module in (main, settings, cloud, plugins, misc, screenshot):
+    for module in (main, settings, cloud, plugins, misc, screenshot, lan):
         for lang, kv in module.STRINGS.items():
             merged.setdefault(lang, {}).update(kv)
     return merged

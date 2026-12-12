@@ -1,7 +1,7 @@
 """SettingsDialog 壳：QTabWidget 容器 + OK / Cancel 路由。
 
 业务在 ui/settings/<*>_tab.py，壳只负责：
-- 装配 7 个 Tab（通用 / 数据库 / 过滤 / 插件 / 云端 / 团队 / 关于）
+- 装配各个 Tab（通用 / 数据库 / 过滤 / 插件 / 云端 / 团队 / 关于）
 - OK 时按顺序：DatabaseTab 校验并写入 MySQL → 各 Tab.apply()
 - get_settings() / get_cloud_api() 供 ui/main_window.py 在 exec() 后调用
 
@@ -24,7 +24,7 @@ from ui.theme import follow_system_theme
 
 
 class SettingsDialog(QDialog):
-    """7 个 Tab 的容器（顺序与旧实现一致）。"""
+    """设置页容器（顺序与旧实现一致）。"""
 
     def __init__(
         self,
@@ -79,7 +79,7 @@ class SettingsDialog(QDialog):
         tab_widget = QTabWidget()
         layout.addWidget(tab_widget)
 
-        # 装配 7 个 Tab。顺序与旧实现一致。
+        # 装配各个 Tab。顺序与旧实现一致。
         self.general_tab = GeneralTab(ctx=self.ctx, parent=self)
         self._tab_name_to_index["general"] = tab_widget.addTab(self.general_tab, t("general"))
 
@@ -115,6 +115,12 @@ class SettingsDialog(QDialog):
             cloud_api=self._cloud_api,
         )
         self._tab_name_to_index["team"] = tab_widget.addTab(self.team_tab, "团队")
+
+        from core.lan.service import SUPPORTED
+        if SUPPORTED and getattr(self.ctx, "lan", None) is not None:
+            from .lan_tab import LanTab
+            self.lan_tab = LanTab(self.ctx.lan, self)
+            self._tab_name_to_index["lan"] = tab_widget.addTab(self.lan_tab, t("lan_title"))
 
         self.about_tab = AboutTab(ctx=self.ctx, parent=self)
         self._tab_name_to_index["about"] = tab_widget.addTab(self.about_tab, t("about"))

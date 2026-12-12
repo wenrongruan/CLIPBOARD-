@@ -17,3 +17,7 @@ pyobjc-framework-Cocoa >= 10.0; sys_platform == "darwin"
 pyobjc-framework-Quartz >= 10.0; sys_platform == "darwin"
 python-xlib >= 0.33; sys_platform == "linux"
 jeepney >= 0.8; sys_platform == "linux"
+
+# LAN device discovery and per-device TLS certificates (desktop installers).
+zeroconf>=0.132,<1
+cryptography>=42

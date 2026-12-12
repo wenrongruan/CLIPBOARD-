@@ -58,7 +58,7 @@ echo [3/4] 生成单文件 Windows 程序...
     --add-data "plugins;plugins" ^
     --add-data "sql/migrations;sql/migrations" ^
     --add-data "i18n_strings;i18n_strings" ^
-    --hidden-import "PySide6.QtCore" ^
+    --collect-submodules zeroconf --hidden-import "PySide6.QtCore" ^
     --hidden-import "PySide6.QtGui" ^
     --hidden-import "PySide6.QtWidgets" ^
     --hidden-import "PIL" ^

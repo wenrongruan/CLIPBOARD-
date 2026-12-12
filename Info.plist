@@ -32,15 +32,17 @@
     <false/>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2024. All rights reserved.</string>
+    <key>NSBonjourServices</key>
+    <array><string>_sc-lan._tcp</string></array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>共享剪贴板可通过局域网连接 MySQL 数据库，实现多设备剪贴板同步共享。</string>
+    <string>发现已配对的电脑，通过局域网共享键鼠、剪贴板或连接 MySQL 数据库。</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>需要通过 Apple Events 访问系统剪贴板服务。</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>需要辅助功能权限以支持全局粘贴热键。</string>
+    <string>需要辅助功能权限以支持全局粘贴热键和已配对电脑的键鼠控制。</string>
     <key>NSPasteboardUsageDescription</key>
     <string>需要访问剪贴板以记录复制的文本与图片到本地历史，便于跨设备同步与快速重新粘贴。</string>
     <key>NSInputMonitoringUsageDescription</key>
-    <string>需要输入监控权限以支持全局热键唤出剪贴板面板。</string>
+    <string>需要输入监控权限以支持全局热键及切换到已配对电脑时转发键鼠操作。</string>
 </dict>
 </plist>
