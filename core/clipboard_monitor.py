@@ -30,16 +30,16 @@ def _is_source_excluded(source_app: str, excluded: tuple) -> bool:
     """
     if not source_app or not excluded:
         return False
-    sa = source_app.lower()
+    sa = source_app.casefold()
     for pat in excluded:
         if not pat:
             continue
-        if pat.lower() in sa:
+        if pat.casefold() in sa:
             return True
     return False
 
 
-def _capture_source(capture_title: bool, seen_failures: set) -> tuple:
+def _capture_source(capture_title: bool, seen_failures: set, excluded=()) -> tuple:
     """捕获当前前台应用，返回 (source_app, source_title)。
 
     失败时降级：首次失败记 WARNING，同类异常之后降级 DEBUG，避免日志刷屏。
@@ -56,6 +56,9 @@ def _capture_source(capture_title: bool, seen_failures: set) -> tuple:
             logger.debug(f"捕获来源 App 再次失败 ({exc_type}): {e}")
         return "", ""
     source_app_value = src.bundle_id or src.app_name or ""
+    if _is_source_excluded(src.app_name, excluded):
+        # A localized display name may have no overlap with the bundle ID.
+        source_app_value = src.app_name
     source_title_value = src.window_title if capture_title else ""
     return source_app_value, source_title_value
 
@@ -251,6 +254,15 @@ class ClipboardMonitor(QObject):
             logger.info(f"文本超过最大长度限制 ({len(text)} > {s.max_text_length})，跳过")
             return
 
+        # Exclusions also apply to existing items, before touch/upload signals.
+        source_app_value, source_title_value = _capture_source(
+            getattr(s, "capture_source_title", False),
+            self._source_app_seen_failures, getattr(s, "excluded_source_apps", ()),
+        )
+        if self._is_excluded(source_app_value, s):
+            self._last_text = text
+            return
+
         # Why: 日志文件可能被日志收集器、备份等路径读取；原始打印前 30 字符会
         # 把剪贴板中的 token/密码等敏感内容泄漏到明文日志。仅记录长度即可。
         logger.debug(f"检测到新文本: 长度 {len(text)} 字符")
@@ -271,14 +283,6 @@ class ClipboardMonitor(QObject):
                 self.item_added.emit(existing)
             except Exception as e:
                 logger.warning(f"重复文本置顶失败: {e}")
-            return
-
-        source_app_value, source_title_value = _capture_source(
-            getattr(s, "capture_source_title", False),
-            self._source_app_seen_failures,
-        )
-        if self._is_excluded(source_app_value, s):
-            self._last_text = text
             return
 
         item = TextClipboardItem(
@@ -344,9 +348,14 @@ class ClipboardMonitor(QObject):
         # 而不是后台线程真正处理到这张图时的前台窗口。
         source_app_value, source_title_value = _capture_source(
             getattr(s, "capture_source_title", False),
-            self._source_app_seen_failures,
+            self._source_app_seen_failures, getattr(s, "excluded_source_apps", ()),
         )
         if self._is_excluded(source_app_value, s):
+            # Polling again after switching apps must not reclassify this image.
+            with self._image_lock:
+                self._image_writes += 1
+                self._last_image_hash = fast_hash
+                self._last_image_full_hash = full_hash
             return
 
         logger.info(f"检测到新图片: {width}x{height}，提交后台处理")

@@ -273,6 +273,10 @@ class ClipboardApp:
         self.tray_icon.setToolTip(t("app_name"))
 
         self._build_tray_menu()
+        if hasattr(self, "lan_menu"):
+            # Menus are rebuilt on language changes, the service lives for the whole app.
+            self.ctx.lan.changed.connect(self._refresh_lan_menu)
+            self.ctx.lan.notice.connect(self._show_lan_notice, Qt.QueuedConnection)
 
         self.tray_icon.activated.connect(self._on_tray_activated)
         self.tray_icon.show()
@@ -345,6 +349,15 @@ class ClipboardApp:
         self.lan_pause.setText(t("lan_resume" if lan.paused else "lan_pause"))
         self.lan_pause.setEnabled(settings().lan_enabled)
         self.lan_disconnect.setEnabled(settings().lan_enabled)
+
+    def _show_lan_notice(self, key):
+        now = time.monotonic()
+        last_key, last_time = getattr(self, "_last_lan_notice", (None, 0))
+        if key == last_key and now - last_time < 5:
+            return
+        self._last_lan_notice = (key, now)
+        self.tray_icon.showMessage(t("lan_title"), t("lan_" + key),
+                                   QSystemTrayIcon.MessageIcon.Warning, 8000)
 
     def _retranslate_tray(self):
         """语言切换后重建托盘菜单（由设置对话框经回调触发）。"""

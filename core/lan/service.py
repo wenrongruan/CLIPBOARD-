@@ -5,6 +5,7 @@ import time
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
+import config
 from config import IS_APPSTORE_BUILD, flush_settings, settings, update_settings
 from .control import Control, CTRL, META, backend
 
@@ -45,9 +46,28 @@ class LanService(QObject):
         self.changed.emit()
 
     def start(self, manual=False):
-        s = settings()
         self.stop()
-        if self.stopping or not SUPPORTED or not s.lan_enabled:
+        if self.stopping or not SUPPORTED:
+            self._status("off")
+            return
+        # A failed atomic replace must not turn a revoked certificate into an
+        # automatic connection on the next launch. Retry before any networking.
+        try:
+            marker = config.get_config_dir() / "lan-revoked"
+            if marker.exists():
+                update_settings(lan_peer_cert="", lan_peer_name="", lan_address="")
+                if not flush_settings():
+                    self._save_error()
+                    return
+                marker.unlink()
+            elif self.status == "save_error" and not flush_settings():
+                self._save_error()
+                return
+        except OSError:
+            self._save_error()
+            return
+        s = settings()
+        if not s.lan_enabled:
             self._status("off")
             return
         if self.paused:
@@ -65,9 +85,16 @@ class LanService(QObject):
         except ImportError:
             self._status("dependency")
 
+    def _save_error(self, notice="save_error"):
+        self.stop()
+        self._status("save_error")
+        self.notice.emit(notice)
+
     def configure(self, **changes):
         options = update_settings(**changes)
-        flush_settings()
+        if not flush_settings():
+            self._save_error()
+            return
         if self.online and changes.keys() <= {"lan_edge", "lan_auto"}:
             if "lan_edge" in changes and self.control and self.control.controller:
                 self.home()
@@ -98,7 +125,20 @@ class LanService(QObject):
             self._status("confirming" if accept else "failed")
 
     def forget(self):
-        self.configure(lan_peer_cert="", lan_peer_name="", lan_address="")
+        self.stop()
+        update_settings(lan_peer_cert="", lan_peer_name="", lan_address="")
+        if not flush_settings():
+            # This empty file can still be created when replacing settings.json
+            # is denied (e.g. a locked file on Windows). Never store credentials.
+            try:
+                (config.get_config_dir() / "lan-revoked").touch(mode=0o600)
+            except OSError:
+                logger.error("LAN revocation could not be persisted. Retry before restarting.")
+                self._save_error("revocation_error")
+                return
+            self._save_error()
+            return
+        self.start()
 
     def pause(self):
         self.paused = not self.paused
@@ -163,8 +203,11 @@ class LanService(QObject):
                 success = self.bridge.apply(kind, data, size)
                 self._send(["ack", seq, success])
                 if success:
+                    self._cancel_keys()
                     self.failed_clip = False
-                if not success:
+                    if self.control:
+                        self.control.return_blocked = False
+                else:
                     self.notice.emit("clip_error")
             elif event == "clip_error":
                 self._ack(value, False)
@@ -174,7 +217,10 @@ class LanService(QObject):
             elif event == "paired":
                 cert, ip = value
                 update_settings(lan_peer_cert=cert, lan_address=ip, lan_peer_name="")
-                flush_settings()
+                if not flush_settings():
+                    update_settings(lan_peer_cert="", lan_address="", lan_peer_name="")
+                    self._save_error()
+                    return
                 self.stop()
                 self._status("connecting")
                 if settings().lan_controller:
@@ -217,12 +263,13 @@ class LanService(QObject):
         self.online = True
         self.permission_error = False
         self.seq = 0
+        self.turn = 0
         self.pending = self.failed_clip = False
         self.syncing = self.returning = False
         self.greeted = False
         self.wall_time = time.time()
         self.last_tick = self.last_ping = time.monotonic()
-        self.bridge = ClipboardBridge(self.monitor, self._send_clip)
+        self.bridge = ClipboardBridge(self.monitor, self._send_clip, self._reject_clip)
         if s.lan_mouse or s.lan_keyboard:
             native = None
             try:
@@ -282,6 +329,8 @@ class LanService(QObject):
         # Do not read the clipboard or build UI from a low-level hook.
         if not self.online or not self.control:
             return
+        if self.active:
+            self.turn += 1
         if self.control.controller:
             self.syncing = self.active
             self.control.wait_for_copy = not self.active and self.control.keyboard
@@ -302,17 +351,47 @@ class LanService(QObject):
         control = self.control
         if not control or not control.wait_for_copy:
             return
+        self.bridge.poll()
+        if not control.wait_for_copy:
+            return
         control.wait_for_copy = False
+        control.return_blocked = not success
         if control.paste_requested:
             control.paste_requested = False
-            if success and control.native.available() and control.focus == control.native.focus():
+            if (success and control.focus and control.native.available()
+                    and control.focus == control.native.focus()):
                 control.native.paste()
             else:
-                self.notice.emit("clip_error")
+                self.notice.emit("paste_cancelled" if success else "clip_error")
+
+    def _local_copy(self):
+        control = self.control
+        if not control:
+            return
+        if control.paste_guard is not None:
+            control.paste_guard = False
+        if control.controller and not self.active:
+            if control.paste_requested:
+                self.notice.emit("paste_cancelled")
+            control.paste_requested = control.wait_for_copy = False
+            control.return_blocked = False
+
+    def _reject_clip(self):
+        if not self.online:
+            return
+        self._local_copy()
+        self.pending = False
+        self.failed_clip = True
+        self._cancel_keys("clip_error")
+        if self.returning:
+            self._resume_paste(False)
 
     def _send_clip(self, kind, value, limit):
         if not self.online:
             return
+        self._local_copy()
+        if self.pending:
+            self._cancel_keys()
         self.seq += 1
         self.pending = True
         self.failed_clip = False
@@ -320,6 +399,9 @@ class LanService(QObject):
         self.worker.post(self.worker.clips, (self.seq, kind, value, limit))
 
     def _ack(self, seq, success):
+        # The OS notification may be behind the network event in the Qt queue.
+        if seq == self.seq and self.pending:
+            self.bridge.poll()
         if seq != self.seq or not self.pending:
             return
         self.pending = False
@@ -331,24 +413,57 @@ class LanService(QObject):
     def _resume_paste(self, success):
         if self.returning:
             self.returning = False
-            self._send(["return_ready", success])
+            self._send(["return_ready", success, self.turn])
+        if self.pending_keys and success:
+            if (not self.pending_focus or not self.active or
+                    self.pending_focus != self.control.native.focus()):
+                self._cancel_keys()
+                return
+        self._finish_keys(success)
+
+    def _cancel_keys(self, notice="paste_cancelled"):
+        if self.pending_keys:
+            self._finish_keys(False)
+            self.notice.emit(notice)
+
+    def _finish_keys(self, success):
+        if self.pending_keys and not success:
+            self._send(["paste_cancel"])
+            if self.control and 86 in self.control.keys:
+                self.control.keys.discard(86)
+                self.control.swallowed.add(86)
         for msg in self.pending_keys:
             if success or msg[1] != 86:
                 self._send(msg)
         self.pending_keys.clear()
 
     def _input(self, msg):
+        if msg[0] in ("clip_error", "paste_cancelled"):
+            self.notice.emit(msg[0])
+            return
         if msg[0] == "leave":
             self.pending_keys.clear()
+        elif msg[0] == "scroll" or (msg[0] == "button" and msg[2]):
+            self._cancel_keys()
         elif msg[0] == "key":
-            paste = msg[1] == 86 and msg[2] and self.control.keys & (CTRL | META)
+            paste = msg[1] == 86 and msg[2] and self.control.keys & (
+                META if self.control.native.mac else CTRL)
+            if self.pending_keys and paste and self.pending_keys[-1] == msg:
+                return
+            if self.pending_keys and msg[2] and not paste:
+                self._cancel_keys()
             if self.pending_keys or (paste and (self.pending or self.syncing)):
+                if not self.pending_keys:
+                    self.pending_focus = self.control.native.focus()
+                    self._send(["paste_wait"])
                 if len(self.pending_keys) >= 128:
                     self._hook_failed()
                     return
                 self.pending_keys.append(msg)
                 return
             if paste and self.failed_clip:
+                self.control.keys.discard(86)
+                self.control.swallowed.add(86)
                 self.notice.emit("clip_error")
                 return
         self._send(msg)
@@ -367,7 +482,9 @@ class LanService(QObject):
                 self.control.negotiate(mouse and s.lan_mouse, keyboard and s.lan_keyboard, mac)
             self.changed.emit()
         elif kind == "return_ready":
-            self._return_ready(msg[1] is True)
+            # Older peers have no handoff number.
+            if len(msg) == 2 or msg[2] == self.turn:
+                self._return_ready(msg[1] is True)
         elif kind == "ack":
             self._ack(msg[1], msg[2] is True)
         elif kind == "no_input" and self.control:
@@ -382,4 +499,6 @@ class LanService(QObject):
                 return
             if kind == "leave":
                 self.pending_keys.clear()
+            elif msg == ["key", 86, True] and self.control.paste_guard is not None:
+                self.bridge.poll()
             self.control.receive(msg)

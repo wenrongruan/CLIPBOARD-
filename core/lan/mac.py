@@ -24,6 +24,10 @@ FLAGS = {91: q.kCGEventFlagMaskCommand, 92: q.kCGEventFlagMaskCommand,
          160: q.kCGEventFlagMaskShift, 161: q.kCGEventFlagMaskShift,
          164: q.kCGEventFlagMaskAlternate, 165: q.kCGEventFlagMaskAlternate,
          20: q.kCGEventFlagMaskAlphaShift}
+# NX_DEVICE*KEYMASK in IOKit/hidsystem/IOLLEvent.h. The high bits in
+# FLAGS alone stay set when just one of the two physical keys is released.
+SIDE_FLAGS = {162: 0x01, 163: 0x2000, 160: 0x02, 161: 0x04,
+              91: 0x08, 92: 0x10, 164: 0x20, 165: 0x40}
 DOWN = [q.kCGEventLeftMouseDown, q.kCGEventRightMouseDown, q.kCGEventOtherMouseDown]
 UP = [q.kCGEventLeftMouseUp, q.kCGEventRightMouseUp, q.kCGEventOtherMouseUp]
 DRAG = [q.kCGEventLeftMouseDragged, q.kCGEventRightMouseDragged, q.kCGEventOtherMouseDragged]
@@ -39,6 +43,7 @@ class Mac:
         self.pinned = False
         self.buttons = set()
         self.mods = set()
+        self.physical_mods = set()
         self.last_click = None
         self.pointer = None
 
@@ -64,6 +69,7 @@ class Mac:
         q.CGEventTapEnable(tap, True)
 
     def stop(self):
+        self.physical_mods.clear()
         if self.pinned:
             self.unpin(self.position())
         if self.tap is not None:
@@ -71,6 +77,19 @@ class Mac:
             q.CFRunLoopRemoveSource(q.CFRunLoopGetMain(), self.source, q.kCFRunLoopCommonModes)
             q.CFMachPortInvalidate(self.tap)
             self.tap = self.source = None
+
+    def _modifier_down(self, key, flags):
+        down = bool(flags & FLAGS.get(key, 0))
+        if key in SIDE_FLAGS:
+            other = key + 1 if key in (91, 160, 162, 164) else key - 1
+            if flags & (SIDE_FLAGS[key] | SIDE_FLAGS[other]):
+                down = bool(flags & SIDE_FLAGS[key])
+            elif down:
+                # Some keyboards only emit the combined flag. FlagsChanged
+                # identifies the side that transitioned, even in that case.
+                down = key not in self.physical_mods
+            (self.physical_mods.add if down else self.physical_mods.discard)(key)
+        return down
 
     def _callback(self, proxy, kind, event, ref):
         try:
@@ -87,7 +106,7 @@ class Mac:
                 key = VK.get(code, 0)
                 down = kind == q.kCGEventKeyDown
                 if kind == q.kCGEventFlagsChanged:
-                    down = bool(q.CGEventGetFlags(event) & FLAGS.get(key, 0))
+                    down = self._modifier_down(key, q.CGEventGetFlags(event))
                 block = self.capture("key", key, down)
             elif kind in MOVE:
                 point = q.CGEventGetLocation(event)
@@ -164,7 +183,17 @@ class Mac:
 
     def focus(self):
         from AppKit import NSWorkspace
-        return NSWorkspace.sharedWorkspace().frontmostApplication().processIdentifier()
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return None
+        pid = app.processIdentifier()
+        windows = q.CGWindowListCopyWindowInfo(
+            q.kCGWindowListOptionOnScreenOnly | q.kCGWindowListExcludeDesktopElements,
+            q.kCGNullWindowID)
+        for window in windows or ():
+            if window.get(q.kCGWindowOwnerPID) == pid and window.get(q.kCGWindowLayer) == 0:
+                return pid, window.get(q.kCGWindowNumber)
+        return None
 
     def paste(self):
         self.mods.add(91)

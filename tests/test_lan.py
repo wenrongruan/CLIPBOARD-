@@ -361,3 +361,349 @@ def test_mac_native_events_without_system_delivery(monkeypatch):
         assert native._callback(None, q.CGEventGetType(event), event, None) is event
     native.failed.assert_not_called()
     native.capture.assert_called_once()
+
+
+def _paste(ctrl):
+    for key, down in ((162, True), (86, True), (86, False), (162, False)):
+        ctrl.capture("key", key, down)
+
+
+def _messages(lan):
+    return [call.args[1] for call in lan.worker.post.call_args_list]
+
+
+@pytest.mark.parametrize("interrupt", ["click", "tab", "focus", "copy"])
+def test_delayed_paste_cancelled_on_interruption(live_session, interrupt):
+    lan, native = live_session
+    ctrl = lan.control
+    ctrl.enter(.5)
+    lan._send_clip("text", "first", 0)
+    _paste(ctrl)
+    if interrupt == "click":
+        ctrl.capture("button", 0, True)
+    elif interrupt == "tab":
+        ctrl.capture("key", 9, True)
+    elif interrupt == "focus":
+        native.focus.return_value = 101
+    else:
+        lan._send_clip("text", "next", 0)
+    lan._message(["ack", 1, True])
+    lan._message(["ack", 2, True])
+    sent = _messages(lan)
+    assert ["key", 86, True] not in sent
+    assert ["key", 162, False] in sent
+    if interrupt == "click":
+        assert sent.index(["key", 162, False]) < sent.index(["button", 0, True])
+
+
+@pytest.mark.parametrize("event", [("button", 0, True), ("key", 9, True)])
+def test_return_paste_cancelled_in_same_window(live_session, event):
+    lan, native = live_session
+    lan.control.enter(.5)
+    lan._message(["leave", .4])
+    _paste(lan.control)
+    lan.control.capture(*event)
+    lan._message(["return_ready", True])
+    native.paste.assert_not_called()
+
+
+def test_receiver_checks_delayed_paste_focus(live_session):
+    lan, native = live_session
+    lan.control.controller = False
+    lan._message(["enter", "left", .5])
+    lan._message(["key", 162, True])
+    lan._message(["paste_wait"])
+    native.focus.return_value = 102
+    lan._message(["key", 86, True])
+    lan._message(["key", 86, False])
+    lan._message(["key", 162, False])
+    assert (86, True) not in [c.args for c in native.key.call_args_list]
+    native.key.assert_called_with(162, False)
+
+
+@pytest.mark.parametrize("reject", ["size", "source", "file", "disabled"])
+def test_rejected_revision_blocks_stale_ack_and_paste(monkeypatch, reject):
+    from unittest.mock import Mock
+    from PySide6.QtCore import QMimeData, QUrl
+    from core.lan import clipboard, service
+    native = Mock(mac=False)
+    native.bounds.return_value = (0, 0, 100, 100)
+    monkeypatch.setattr(service, "backend", lambda: native)
+    monitor = Mock()
+    mime = QMimeData()
+    monitor.clipboard.mimeData.return_value = mime
+    monitor.clipboard.text.side_effect = mime.text
+    revision = 0
+    monkeypatch.setattr(clipboard, "revision", lambda: revision)
+    lan = service.LanService(monitor)
+    lan.worker = Mock()
+    lan.worker.is_alive.return_value = False
+    lan._connected("192.168.1.2")
+    lan._message(["hello", False, True, True, "Peer"])
+    try:
+        mime.setText("first")
+        revision += 1
+        lan.control.enter(.5)
+        lan._refresh_control()
+        _paste(lan.control)
+        revision += 1
+        mime.setText("filtered")
+        if reject == "source":
+            update_settings(excluded_source_apps=("private",))
+            monkeypatch.setattr(clipboard, "_capture_source", lambda *_: ("Private", ""))
+        elif reject == "size":
+            update_settings(max_text_length=3)
+        elif reject == "file":
+            mime.setUrls([QUrl.fromLocalFile("/tmp/doc")])
+        else:
+            update_settings(lan_text=False)
+        lan.bridge.poll()
+        lan._message(["ack", 1, True])
+        _paste(lan.control)
+        assert ["key", 86, True] not in _messages(lan)
+        assert lan.failed_clip and not lan.pending
+        update_settings(excluded_source_apps=(), max_text_length=0, lan_text=True)
+        revision += 1
+        mime.clear()
+        mime.setText("ok")
+        lan.bridge.poll()
+        lan._message(["ack", lan.seq, True])
+        _paste(lan.control)
+        assert _messages(lan).count(["key", 86, True]) == 1
+    finally:
+        lan.shutdown()
+
+
+def test_discovery_refresh_keeps_selected_device_and_manual_ip():
+    from unittest.mock import Mock
+    from core.lan.service import LanService
+    from ui.settings.lan_tab import LanTab
+    from i18n import t
+    from PySide6.QtWidgets import QApplication
+    update_settings(lan_enabled=True)
+    lan = LanService(None)
+    lan.worker = Mock()
+    lan.worker.is_alive.return_value = False
+    tab = LanTab(lan)
+    try:
+        lan._handle(lan.worker, "ready", None)
+        lan._handle(lan.worker, "found", ("one", "First", "192.168.0.3"))
+        tab.ip.setCurrentIndex(0)
+        lan._handle(lan.worker, "found", ("two", "Second", "192.168.0.4"))
+        lan._handle(lan.worker, "found", ("one", "First", "192.168.0.5"))
+        tab.action.click()
+        lan.worker.post.assert_called_once_with(lan.worker.addresses, "192.168.0.5")
+        lan._handle(lan.worker, "retry", None)
+        tab.ip.setEditText("wrong")
+        lan._handle(lan.worker, "found", ("two", "", ""))
+        assert tab.ip.currentText() == "wrong"
+        tab.action.click()
+        QApplication.processEvents()
+        assert tab.feedback.text() == t("lan_ip")
+    finally:
+        tab.close()
+        lan.shutdown()
+
+
+def test_tray_tracks_lan_and_delivers_one_notice_after_rebuild(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import main
+    from core.lan import service
+    from PySide6.QtWidgets import QApplication
+    from i18n import t
+    lan = service.LanService(None)
+    monkeypatch.setattr(service, "SUPPORTED", True)
+    icon = Mock()
+    monkeypatch.setattr(main, "QSystemTrayIcon", Mock(return_value=icon))
+    app = main.ClipboardApp.__new__(main.ClipboardApp)
+    app.app = QApplication.instance()
+    app.ctx = SimpleNamespace(lan=lan)
+    app._create_tray_icon()
+    try:
+        assert not app.lan_pause.isEnabled()
+        update_settings(lan_enabled=True, lan_controller=False)
+        lan.start()
+        assert app.lan_pause.isEnabled() and app.lan_disconnect.isEnabled()
+        lan.pause()
+        assert app.lan_pause.text() == t("lan_resume")
+        assert t("lan_paused") in app.lan_menu.title()
+        app._retranslate_tray()
+        lan.notice.emit("discovery_error")
+        QApplication.processEvents()
+        icon.showMessage.assert_called_once()
+        assert t("lan_discovery_error") in icon.showMessage.call_args.args
+        lan.disconnect()
+        assert not app.lan_disconnect.isEnabled()
+    finally:
+        lan.shutdown()
+        app.tray_menu.deleteLater()
+
+
+def test_forget_write_failure_blocks_reconnect_even_on_restart(monkeypatch, tmp_path):
+    import config
+    from unittest.mock import Mock
+    from core.lan import service
+    monkeypatch.setattr(service, "SUPPORTED", True)
+    worker = Mock()
+    monkeypatch.setattr(network, "Network", worker)
+    update_settings(lan_enabled=True, lan_controller=False, lan_peer_cert="old")
+    config.flush_settings()
+    lan = service.LanService(None)
+    notices = []
+    lan.notice.connect(notices.append)
+    with monkeypatch.context() as m:
+        m.setattr(config.os, "replace", Mock(side_effect=PermissionError("read only")))
+        lan.forget()
+        assert lan.status == "save_error" and notices and not lan.online
+        assert not lan.retry.isActive()
+        lan.shutdown()
+        monkeypatch.setattr(config, "_store", config.SettingsStore(tmp_path / "settings.json"))
+        lan = service.LanService(None)
+        lan.start()
+        worker.assert_not_called()
+        assert not settings().lan_peer_cert
+    lan.start()
+    assert not config.SettingsStore(tmp_path / "settings.json").snapshot().lan_peer_cert
+    worker.assert_not_called()
+    lan.shutdown()
+
+
+def test_pair_write_failure_does_not_start_or_keep_trust(monkeypatch):
+    import config
+    from unittest.mock import Mock
+    from core.lan.service import LanService
+    update_settings(lan_enabled=True, lan_controller=False)
+    lan = LanService(None)
+    lan.worker = Mock()
+    lan.worker.is_alive.return_value = False
+    with monkeypatch.context() as m:
+        m.setattr(config.os, "replace", Mock(side_effect=PermissionError("read only")))
+        lan._handle(lan.worker, "paired", ("peer", "192.168.1.2"))
+    assert not settings().lan_peer_cert and lan.worker is None
+    assert lan.status == "save_error"
+    lan.shutdown()
+
+
+@pytest.mark.parametrize("left,right,mask_l,mask_r", [
+    (56, 60, 2, 4), (59, 62, 1, 0x2000), (55, 54, 8, 16), (58, 61, 32, 64)
+])
+def test_mac_overlapping_modifier_releases(left, right, mask_l, mask_r):
+    from unittest.mock import Mock
+    q = pytest.importorskip("Quartz")
+    from core.lan.mac import Mac, VK, FLAGS
+    native = Mac()
+    ctrl = Control(settings(), native, Mock(), Mock())
+    ctrl.negotiate(False, True, True)
+    ctrl.enter(.5)
+    native.capture = ctrl.capture
+    native.failed = Mock()
+    for code, side in ((left, mask_l), (right, mask_l | mask_r), (left, mask_r), (right, 0)):
+        event = q.CGEventCreateKeyboardEvent(None, code, True)
+        q.CGEventSetFlags(event, (FLAGS[VK[code]] | side) if side else 0)
+        native._callback(None, q.kCGEventFlagsChanged, event, None)
+    native.failed.assert_not_called()
+    assert not ctrl.held and not ctrl.keys
+
+
+def test_stale_return_and_filtered_return_never_paste(live_session):
+    lan, native = live_session
+    ctrl = lan.control
+    ctrl.enter(.5)
+    ctrl.release()
+    ctrl.enter(.5)
+    ctrl.release()
+    _paste(ctrl)
+    lan._message(["return_ready", True, 1])
+    assert ctrl.wait_for_copy
+    native.paste.assert_not_called()
+    lan._message(["return_ready", False, 2])
+    assert not ctrl.wait_for_copy
+    native.paste.assert_not_called()
+    ctrl.capture("key", 162, True)
+    assert ctrl.capture("key", 86, True)
+    assert ctrl.capture("key", 86, False)
+    lan._send_clip("text", "new local copy", 0)
+    assert not ctrl.capture("key", 86, True)
+
+
+def test_rejection_while_returning_reports_failure_immediately(live_session):
+    lan, _ = live_session
+    lan.control.controller = False
+    lan._message(["enter", "left", .5])
+    lan._send_clip("text", "old", 0)
+    lan._message(["leave", .5])
+    lan._refresh_control()
+    lan._reject_clip()
+    lan._message(["ack", 1, True])
+    replies = [m for m in _messages(lan) if m[0] == "return_ready"]
+    assert replies == [["return_ready", False, 1]]
+
+
+def test_local_copy_invalidates_pending_return(live_session):
+    lan, native = live_session
+    lan.control.enter(.5)
+    lan.control.release()
+    _paste(lan.control)
+    lan._send_clip("text", "newer", 0)
+    lan._message(["return_ready", True])
+    native.paste.assert_not_called()
+
+
+def test_receiver_rejects_clipboard_change_before_delayed_paste(live_session):
+    lan, native = live_session
+    lan.control.controller = False
+    lan._message(["enter", "left", .5])
+    lan._message(["key", 162, True])
+    lan._message(["paste_wait"])
+    lan._send_clip("text", "new copy", 0)
+    lan._message(["key", 86, True])
+    lan._message(["key", 86, False])
+    assert (86, True) not in [c.args for c in native.key.call_args_list]
+
+
+def test_filtered_display_name_excludes_duplicates_and_later_image_polls(monkeypatch):
+    from unittest.mock import Mock
+    from PySide6.QtGui import QImage
+    from core import clipboard_monitor
+    from core.source_app import SourceApp
+    monitor = clipboard_monitor.ClipboardMonitor(Mock())
+    monitor.clipboard = Mock()
+    monitor.clipboard.text.return_value = "duplicate"
+    image = QImage(16, 16, QImage.Format_RGBA8888)
+    image.fill(0xff332211)
+    monitor.clipboard.image.return_value = image
+    monkeypatch.setattr(monitor._image_executor, "submit", Mock())
+    source = SourceApp(bundle_id="com.example.other", app_name="SafeBank")
+    monkeypatch.setattr(clipboard_monitor, "get_current_source_app", lambda: source)
+    opts = update_settings(excluded_source_apps=("bank",))
+    monitor._handle_text(opts)
+    monitor.repository.get_existing_hashes.assert_not_called()
+    monitor._handle_image(opts)
+    source = SourceApp(bundle_id="com.example.editor", app_name="Editor")
+    monitor._handle_image(opts)
+    monitor._image_executor.submit.assert_not_called()
+    monitor.stop()
+
+
+def test_revocation_when_directory_is_read_only_requires_retry(monkeypatch):
+    import config
+    from pathlib import Path
+    from unittest.mock import Mock
+    from core.lan import service
+    monkeypatch.setattr(service, "SUPPORTED", True)
+    update_settings(lan_enabled=True, lan_controller=False, lan_peer_cert="old")
+    assert config.flush_settings()
+    lan = service.LanService(None)
+    notices = []
+    lan.notice.connect(notices.append)
+    with monkeypatch.context() as m:
+        m.setattr(config.os, "replace", Mock(side_effect=PermissionError))
+        m.setattr(Path, "touch", Mock(side_effect=PermissionError))
+        lan.forget()
+        assert notices == ["revocation_error"]
+        assert not lan.online and lan.status == "save_error"
+    lan.start()
+    assert lan.status == "idle"
+    assert not config.SettingsStore(config.get_config_file()).snapshot().lan_peer_cert
+    lan.shutdown()

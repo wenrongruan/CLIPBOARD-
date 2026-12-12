@@ -1,7 +1,7 @@
 """Live LAN controls. Never interpret a LAN-provided name as rich text."""
 import sys
 
-from PySide6.QtCore import Qt, QRect, Signal, QUrl
+from PySide6.QtCore import Qt, QRect, Signal, QUrl, QTimer
 from PySide6.QtGui import QPainter, QPalette, QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QMessageBox,
                                QPushButton, QScrollArea, QVBoxLayout, QWidget)
@@ -110,6 +110,11 @@ class LanTab(QScrollArea):
         self.ip.setEditText(s.lan_address)
         self.action = QPushButton()
         row(self.ip, self.action).setStretch(0, 1)
+        self.feedback = label()
+        self.feedback.hide()
+        layout.addWidget(self.feedback)
+        self.feedback_timer = QTimer(self, singleShot=True, interval=10000)
+        self.feedback_timer.timeout.connect(self.feedback.hide)
         self.challenge = label(t("lan_code"))
         layout.addWidget(self.challenge)
         self.code = label()
@@ -157,7 +162,13 @@ class LanTab(QScrollArea):
         self.accept.clicked.connect(lambda: service.confirm(True))
         self.reject.clicked.connect(lambda: service.confirm(False))
         service.changed.connect(self.refresh)
+        service.notice.connect(self._show_notice, Qt.QueuedConnection)
         self.refresh()
+
+    def _show_notice(self, key):
+        self.feedback.setText(t("lan_" + key))
+        self.feedback.show()
+        self.feedback_timer.start()
 
     def _edge_changed(self):
         self.screens.edge = self.edge.currentData()
@@ -171,10 +182,14 @@ class LanTab(QScrollArea):
             self.service.forget()
 
     def _action(self):
+        self.feedback.hide()
+        if self.service.status == "save_error":
+            self.service.start()
+            return
         if settings().lan_controller and (settings().lan_peer_cert or self.service.status in ("ready", "retry")):
-            address = self.ip.currentText().strip()
-            if self.ip.currentIndex() >= 0 and self.ip.itemText(self.ip.currentIndex()) == address:
-                address = self.ip.currentData()
+            text = self.ip.currentText()
+            selected = self.ip.currentIndex() >= 0 and self.ip.itemText(self.ip.currentIndex()) == text
+            address = self.ip.currentData() if selected else text.strip()
             self.service.connect_to(address or settings().lan_address)
         else:
             self.service.start(manual=True)
@@ -193,20 +208,29 @@ class LanTab(QScrollArea):
         self.peer.setText(t("lan_peer") + "   " + (s.lan_peer_name or s.lan_address))
         self.forget.setVisible(paired)
         self.ip.setVisible(s.lan_controller and not service.online)
-        devices = list(service.devices.values())
+        devices = list(service.devices.items())
         if devices != getattr(self, "_devices", []):
             self._devices = devices
             current = self.ip.currentText()
+            # Preserve the instance (even across address changes) or a manual edit.
+            selected = None
+            if self.ip.currentIndex() >= 0 and self.ip.itemText(self.ip.currentIndex()) == current:
+                selected = self.ip.currentData(Qt.UserRole + 1)
             self.ip.clear()
-            for name, ip in devices:
+            for index, (instance, (name, ip)) in enumerate(devices):
                 self.ip.addItem(f"{name}   {ip}", ip)
-            self.ip.setCurrentIndex(-1)
-            self.ip.setEditText(current)
+                self.ip.setItemData(index, instance, Qt.UserRole + 1)
+            self.ip.setCurrentIndex(self.ip.findData(selected, Qt.UserRole + 1) if selected else -1)
+            if not selected:
+                self.ip.setEditText(current)
         if service.online:
             self.ip.setEditText(s.lan_address)
         self.action.setText(t("lan_connect" if paired else "lan_pair" if s.lan_controller else "lan_allow"))
         self.action.setEnabled(s.lan_enabled and not service.paused and service.status not in
                                ("starting", "connecting", "confirm", "confirming", "listening"))
+        if service.status == "save_error":
+            self.action.setText(t("lan_retry_save"))
+            self.action.setEnabled(True)
         for widget in (self.accept, self.reject, self.challenge, self.code):
             widget.setVisible(bool(service.code))
         self.code.setText(service.code)

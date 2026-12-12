@@ -343,3 +343,25 @@ def test_team_tab_create_space_registers_on_backend(qapp):
         assert spaces.local_creates == []
     finally:
         tab.close()
+
+
+def test_excluded_apps_saved_from_filter_tab(qapp, ctx, monkeypatch):
+    from unittest.mock import Mock
+    from PySide6.QtWidgets import QWidget, QDialog
+    from ui.main_window_helpers import show_settings_dialog
+    from ui.settings import SettingsDialog
+    import config
+    window = QWidget()
+    window.ctx = ctx
+    window.cloud_api = window.plugin_manager = window.space_service = None
+    window.entitlement_service = None
+    window.cloud_controller = Mock()
+    def edit(dialog):
+        dialog.filter_tab.excluded_apps_edit.setText(" KeePass, 1Password， keepass, ,银行 ")
+        return QDialog.Accepted
+    monkeypatch.setattr(SettingsDialog, "exec", edit)
+    show_settings_dialog(window, "filter")
+    config.flush_settings()
+    assert config.SettingsStore(config.get_config_file()).snapshot().excluded_source_apps == (
+        "KeePass", "1Password", "银行")
+    window.deleteLater()

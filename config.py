@@ -552,7 +552,7 @@ class SettingsStore:
                 self._write_payload(path, payload)
         return snapshot
 
-    def flush(self) -> None:
+    def flush(self) -> bool:
         """手动触发落盘(应用退出时调用)。"""
         # 先停掉防抖定时器，避免 flush 后定时器触发重复写盘
         if self._save_timer is not None:
@@ -560,7 +560,7 @@ class SettingsStore:
                 self._save_timer.stop()
             except RuntimeError:
                 pass  # Qt 对象已析构，忽略
-        self._sync_flush()
+        return self._sync_flush()
 
     def _capture_flush_payload_locked(self):
         """锁内抓取 (path, serializable_dict) 快照。调用方持锁并负责写盘。"""
@@ -568,7 +568,7 @@ class SettingsStore:
             return None, None
         return self._resolve_path(), _snapshot_to_dict(self._snapshot, self._extras)
 
-    def _write_payload(self, path: Path, data: dict) -> None:
+    def _write_payload(self, path: Path, data: dict) -> bool:
         """锁外 I/O：写文件失败仅记录日志并重置 dirty，让下次修改重新触发落盘。
 
         Why: 过去实现在 RLock 上手动 release/acquire，破坏重入语义；若持锁期间
@@ -585,10 +585,12 @@ class SettingsStore:
                 except OSError:
                     pass
             os.replace(tmp_path, path)
+            return True
         except IOError as e:
             logger.error(f"配置写入失败 ({path}): {e}")
             with self._lock:
                 self._dirty = True
+            return False
 
     def _schedule_save(self) -> None:
         """主线程用 QTimer 合并 2s 写入;非主线程/无 Qt 直接同步落盘。"""
@@ -610,15 +612,14 @@ class SettingsStore:
         except (ImportError, RuntimeError):
             self._sync_flush()
 
-    def _sync_flush(self) -> None:
+    def _sync_flush(self) -> bool:
         with self._flush_lock:
             with self._lock:
                 if not self._dirty:
-                    return
+                    return True
                 self._dirty = False
                 path, payload = self._capture_flush_payload_locked()
-            if payload is not None:
-                self._write_payload(path, payload)
+            return payload is None or self._write_payload(path, payload)
 
     def _deferred_flush(self) -> None:
         self._sync_flush()
@@ -647,8 +648,8 @@ def replace_settings(new_snapshot: AppSettings) -> AppSettings:
     return _store.replace_snapshot(new_snapshot)
 
 
-def flush_settings() -> None:
-    _store.flush()
+def flush_settings() -> bool:
+    return _store.flush()
 
 
 # settings_dialog 使用:整个 dict 的读/写

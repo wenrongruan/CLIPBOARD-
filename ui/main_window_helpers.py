@@ -426,7 +426,7 @@ def show_settings_dialog(window, initial_tab: str = ""):
 
     for key in ("save_text", "save_images", "max_text_length",
                 "max_image_size_kb", "max_items", "retention_days",
-                "poll_interval_ms"):
+                "poll_interval_ms", "excluded_source_apps"):
         batch[key] = dlg_settings[key]
 
     if batch:

@@ -29,10 +29,11 @@ def allowed(options, kind, value, size=0):
 
 
 class ClipboardBridge:
-    def __init__(self, monitor, send):
+    def __init__(self, monitor, send, rejected=None):
         self.monitor = monitor
         self.clipboard = monitor.clipboard
         self.send = send
+        self.rejected = rejected
         self.writing = False
         self.last = revision()
         self.clipboard.dataChanged.connect(self.poll)
@@ -47,14 +48,22 @@ class ClipboardBridge:
         if token == self.last:
             return
         mime = self.clipboard.mimeData()
-        if mime is None:
-            return
-        self.last = token
+        if mime is not None:
+            self.last = token
+            if self._share(mime, token):
+                return
+        # A rejected revision supersedes an earlier transfer just like a sent
+        # revision. It must never release a queued paste on an older ACK.
+        if self.rejected is not None:
+            self.rejected()
+
+    def _share(self, mime, token):
         if mime.hasUrls() and any(u.isLocalFile() for u in mime.urls()):
             return
         options = settings()
         if options.excluded_source_apps:
-            source, _ = _capture_source(False, self.monitor._source_app_seen_failures)
+            source, _ = _capture_source(False, self.monitor._source_app_seen_failures,
+                                        options.excluded_source_apps)
             if not source or _is_source_excluded(source, options.excluded_source_apps):
                 return
         if mime.hasImage():
@@ -69,6 +78,7 @@ class ClipboardBridge:
             return
         if allowed(options, kind, value) and revision() == token:
             self.send(kind, value, options.max_image_size_kb)
+            return True
 
     def apply(self, kind, value, size):
         if not allowed(settings(), kind, value, size):

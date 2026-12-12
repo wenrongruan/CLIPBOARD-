@@ -1,7 +1,7 @@
 """过滤与存储 Tab：保留文本/图片开关、上限、清理策略、轮询间隔。"""
 
 from PySide6.QtWidgets import (
-    QCheckBox, QFormLayout, QGroupBox, QSpinBox, QVBoxLayout, QWidget,
+    QCheckBox, QFormLayout, QGroupBox, QLineEdit, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from config import settings
@@ -48,6 +48,11 @@ class FilterTab(QWidget):
         self.max_image_size_spin.setSuffix(" KB")
         filter_group_layout.addRow(t("max_image_size"), self.max_image_size_spin)
 
+        self.excluded_apps_edit = QLineEdit(", ".join(settings().excluded_source_apps))
+        self.excluded_apps_edit.setPlaceholderText(t("lan_exclude_hint"))
+        self.excluded_apps_edit.setToolTip(t("lan_exclude_hint"))
+        filter_group_layout.addRow(t("lan_exclude_apps"), self.excluded_apps_edit)
+
         layout.addWidget(filter_group)
 
         # ---- 存储管理 ----
@@ -79,7 +84,13 @@ class FilterTab(QWidget):
         layout.addStretch()
 
     def collect(self) -> dict:
+        patterns = {}
+        for item in self.excluded_apps_edit.text().replace("，", ",").split(","):
+            item = item.strip()
+            if item:
+                patterns.setdefault(item.casefold(), item)
         return {
+            "excluded_source_apps": tuple(patterns.values()),
             "save_text": self.save_text_check.isChecked(),
             "save_images": self.save_images_check.isChecked(),
             "max_text_length": self.max_text_length_spin.value(),
