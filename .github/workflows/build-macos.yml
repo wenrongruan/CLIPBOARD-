@@ -34,7 +34,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --onefile --windowed --name "SharedClipboard" --icon "NONE" --add-data "core;core" --add-data "ui;ui" --add-data "utils;utils" --add-data "sql;sql" --add-data "i18n_strings;i18n_strings" --add-data "plugins;plugins" --hidden-import "PySide6.QtCore" --hidden-import "PySide6.QtGui" --hidden-import "PySide6.QtWidgets" --hidden-import "PIL" main.py
+          pyinstaller --onefile --windowed --name "SharedClipboard" --icon "NONE" --add-data "core;core" --add-data "ui;ui" --add-data "utils;utils" --add-data "sql/migrations;sql/migrations" --add-data "i18n_strings;i18n_strings" --add-data "plugins;plugins" --hidden-import "PySide6.QtCore" --hidden-import "PySide6.QtGui" --hidden-import "PySide6.QtWidgets" --hidden-import "PIL" main.py
 
       - name: Upload Windows EXE
         uses: actions/upload-artifact@v4
@@ -71,7 +71,7 @@ jobs:
             --add-data "core:core" \
             --add-data "ui:ui" \
             --add-data "utils:utils" \
-            --add-data "sql:sql" \
+            --add-data "sql/migrations:sql/migrations" \
             --add-data "i18n_strings:i18n_strings" \
             --add-data "plugins:plugins" \
             --hidden-import "PySide6.QtCore" \
@@ -160,7 +160,7 @@ jobs:
             --add-data "ui:ui" \
             --add-data "utils:utils" \
             --add-data "icons:icons" \
-            --add-data "sql:sql" \
+            --add-data "sql/migrations:sql/migrations" \
             --add-data "i18n_strings:i18n_strings" \
             --add-data "plugins:plugins" \
             --hidden-import "PySide6.QtCore" \

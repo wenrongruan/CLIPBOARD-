@@ -161,7 +161,7 @@ pyinstaller \
     --add-data "core:core" \
     --add-data "ui:ui" \
     --add-data "utils:utils" \
-    --add-data "sql:sql" \
+    --add-data "sql/migrations:sql/migrations" \
     --add-data "i18n_strings:i18n_strings" \
     --add-data "${APPSTORE_PLUGINS_DIR}:plugins" \
     --add-data "i18n.py:." \

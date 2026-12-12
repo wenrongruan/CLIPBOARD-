@@ -1,7 +1,6 @@
 """SpacesClient：团队空间（space）+ 分享链接（share-link）接口。
 
-v3.4 新增：团队协作空间。None=个人空间不走这些 API；
-返回结构以服务端为准（见 website/api），客户端按 dict 透传给 SpaceService。
+个人空间（None）不调用这些接口。团队空间的响应以 dict 透传给 SpaceService。
 """
 
 from __future__ import annotations

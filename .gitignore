@@ -34,20 +34,21 @@ clipboard.db
 *.provisionprofile
 upload.sh
 .venv_appstore/
-.playwright-mcp/
+.venv_windows/
 .claude/
 .serena/
 .codex/
 .workbuddy/
-dist_windows/
 sharedclipboard-appstore-release/
-
-# Website (not open source)
-website/
 .pillow_fuse/
 
-# Local database exports
+# 旧工作区可能仍有本地服务代码和数据库导出，避免误提交
+website/
 sql/公共.sql
 
-# pytest 临时目录（--basetemp 会落在仓库内）
+# 本地测试文件
+.pytest_cache/
 .pytest_tmp/
+
+# 各平台构建和已发布的本地安装包
+/dist_*/

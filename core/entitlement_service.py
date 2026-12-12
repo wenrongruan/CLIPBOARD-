@@ -8,7 +8,7 @@
 重要约定：
 - 本地缓存可被篡改，但不影响服务端强校验（上传到 /files/request-upload 时会二次确认）
 - plan == 'free' 或 status != 'active' → files_enabled = False
-- 档位命名与云端 website/api/config.php 对齐：free / basic / super / ultimate
+- 订阅档位以云端返回的 plan 为准，未知值按免费档处理
 - 文件单体上限硬编码 1 GB，与服务端保持一致
 """
 
@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # 客户端硬上限：1 GB/单文件。服务端也会校验，这里只是为了尽早拦截。
 MAX_SINGLE_FILE_BYTES = 1 << 30
-# 配额兜底值，仅在云端响应缺少 files.quota_bytes 时使用。权威值见 website/api/config.php 的 'plans'。
+# 仅在云端响应缺少 files.quota_bytes 时使用以下默认配额。
 _DEFAULT_BASIC_QUOTA_BYTES = 5 * (1 << 30)         # 5 GB
 _DEFAULT_SUPER_QUOTA_BYTES = 50 * (1 << 30)        # 50 GB
 _DEFAULT_ULTIMATE_QUOTA_BYTES = 200 * (1 << 30)    # 200 GB

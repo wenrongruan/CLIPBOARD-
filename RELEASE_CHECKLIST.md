@@ -1,8 +1,6 @@
 # SharedClipboard Release Checklist
 
-Date: 2026-05-21
-
-Use this checklist before tagging or packaging a v1.0-style release.
+Use this checklist before tagging or packaging a SharedClipboard release.
 
 ## 1. Workspace Hygiene
 
@@ -10,14 +8,15 @@ Use this checklist before tagging or packaging a v1.0-style release.
 - Separate unrelated local changes from release changes.
 - Confirm newly added files are intentionally tracked.
 - Do not ship with debug-only files, local logs, or generated build artifacts unless they are expected release inputs.
-- Review `RISK_REGISTER.md` and confirm every P0 gate is satisfied.
+- Verify the package contains the SQLite scripts in `sql/migrations/` and no database exports.
 
 ## 2. Automated Tests
 
 Run the full suite:
 
 ```powershell
-pytest -q
+python -m pytest tests -q
+python scripts/gen_hash_vectors.py --check
 ```
 
 Run the local main-path E2E explicitly:
@@ -32,7 +31,8 @@ Run startup and health guardrails:
 pytest tests/test_startup_metrics.py tests/test_health_reporter.py tests/test_smoke.py -q
 ```
 
-Expected release gate: all tests pass.
+For mobile or shared data format changes, run `flutter analyze` and `flutter test` in `mobile/`.
+Record any skipped integration tests and the environment they require.
 
 ## 3. Startup Performance Baseline
 

@@ -56,7 +56,7 @@ echo [3/4] 生成单文件 Windows 程序...
     --icon "icons\app.ico" ^
     --add-data "icons;icons" ^
     --add-data "plugins;plugins" ^
-    --add-data "sql;sql" ^
+    --add-data "sql/migrations;sql/migrations" ^
     --add-data "i18n_strings;i18n_strings" ^
     --hidden-import "PySide6.QtCore" ^
     --hidden-import "PySide6.QtGui" ^

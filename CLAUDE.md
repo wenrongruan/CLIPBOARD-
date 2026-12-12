@@ -26,7 +26,8 @@
 - 文件云同步（付费功能）由 `core/file_sync_service.py` + `core/file_repository.py` + `core/file_storage.py` 实现，付费闸在 `core/entitlement_service.py`。
 - 截图（区域/全屏/窗口）由 `core/screenshot_service.py` 取景：macOS 调 `/usr/sbin/screencapture`（需要「屏幕录制」权限，`has_screen_recording_permission()` 探测），其他平台走 Qt 抓屏 + `ui/screenshot_overlay.py` 遮罩框选。截图落库复用 `ClipboardMonitor.persist_image_bytes()`，不直接写库。
 - 截图热键是第二个全局热键（`settings.screenshot_hotkey`，默认 macOS `<cmd>+<shift>+a`、其他平台 `<ctrl>+<shift>+a`）；macOS 上两个热键各用一个 `MacOSGlobalHotkey` 实例，非 macOS 走 pynput 的 `GlobalHotKeys` dict。热键只在启动时注册，改了要重启。
-- 官网与后端 API 源码在 `website/` 子目录（部署到 `www.jlike.com`）。`website/CLAUDE.md` 有详细说明；客户端里的 `pricing.html` / `account.html` / `privacy.html` 外链都指向同一仓库的前端。
+- 本仓库只维护桌面端和移动端。云同步、账号和分享使用远程 API，桌面端接口封装在 `core/cloud/`，移动端接口封装在 `mobile/lib/data/api/`。
+- 桌面端打包只收录 `sql/migrations/` 下的 SQLite 迁移，`sql/个人.sql` 供自建 MySQL 使用。
 - 团队邀请的字段约定（v3.5）：客户端 `invite_space_member` body 是 `{email, role}`，后端 `space_invitations` 表永远落库；响应有 `status=added` / `status=invite_pending` 两种，都带 `invitation_url`。客户端 UI 展示并复制此链接，不再发邮件。
 - 移动端是 `mobile/` 下的 Flutter 工程（包名 `com.wenrongruan.sharedclipboard.mobile`），只对接剪贴板/账号/设备接口，v1 不含任何付费/购买入口与相关文案。服务端 refresh token 单次使用，iOS 分享扩展与 Android 入口是独立进程，刷新令牌前后都要重读共享存储，否则会把主 App 踢下线（见 `mobile/lib/data/api/api_client.dart`）。
 - 内容哈希 `sha256(utf8).hexdigest()[:32]` 是桌面端与移动端的去重契约，对照数据见 `mobile/test/fixtures/hash_vectors.json`，由 `scripts/gen_hash_vectors.py` 生成。
@@ -35,10 +36,10 @@
 
 1. `README.md`
 2. `PLUGIN_SYSTEM_DESIGN.md`
-3. `PRODUCT_STRATEGY.md`
-4. `TEST_REVIEW_REPORT_2026-04-17.md`
+3. `RELEASE_CHECKLIST.md`
+4. `mobile/README.md`
 
 ## 验证建议
 
 - 文档改动完成后，至少检查 `git status`。
-- 如果文档涉及测试结论，优先用 `pytest -q` 的实际结果更新。
+- 桌面端执行 `python -m pytest tests -q`。移动端在 `mobile/` 下执行 `flutter analyze` 和 `flutter test`。

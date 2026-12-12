@@ -1,18 +1,4 @@
-/*
- Navicat Premium Data Transfer
-
- Source Server         : 共享(个人)
- Source Server Type    : MySQL
- Source Server Version : 80036
- Source Host           : rm-bp17sr7d7w77k5wf7no.mysql.rds.aliyuncs.com:3306
- Source Schema         : sharedclipboard
-
- Target Server Type    : MySQL
- Target Server Version : 80036
- File Encoding         : 65001
-
- Date: 20/04/2026 12:00:16
-*/
+-- 个人剪贴板 MySQL 初始化脚本。仅在新建的空库中执行，已有的同名表会被删除。
 
 SET NAMES utf8mb4;
 SET FOREIGN_KEY_CHECKS = 0;

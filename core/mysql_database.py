@@ -598,8 +598,7 @@ class MySQLDatabaseManager(AbstractDatabaseManager):
         except Exception as e:
             return False, f"MySQL 连接失败: {str(e)}"
 
-    # website/api 公共库独有的标志表。命中任意一张即判定为"这是 api 的公共库"，
-    # 客户端个人 MySQL 里不会出现这些表。
+    # 检测到任一服务端标志表时，禁止将该库用作客户端个人库。
     # Why: 历史上客户端和 api 共用过同一个库, `clipboard_items` / `cloud_files` /
     #      `cloud_file_upload_parts` 三张同名表 schema 不一致导致 "Unknown column" 报错。
     API_RESERVED_TABLES = ("subscriptions", "api_keys", "schema_migrations")
@@ -609,8 +608,7 @@ class MySQLDatabaseManager(AbstractDatabaseManager):
         host: str, port: int, user: str, password: str, database: str
     ) -> list:
         """
-        检测目标库是否包含 website/api 专用的标志表。
-        返回: 命中的表名列表（为空代表这是一个干净的个人库）。
+        返回目标库中匹配的服务端标志表名。未命中或无法连接时返回空列表。
         """
         if not PYMYSQL_AVAILABLE or not database:
             return []

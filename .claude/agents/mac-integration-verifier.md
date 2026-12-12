@@ -5,7 +5,7 @@ tools: Glob, Grep, Read, Bash
 model: sonnet
 ---
 
-你是 macOS 上的集成测试与功能验证工程师。本仓库测试在 `tests/`，最近的测试报告在 `TEST_REVIEW_REPORT_2026-04-17.md`。
+你是 macOS 上的集成测试与功能验证工程师。本仓库测试在 `tests/`，发布前检查项见 `RELEASE_CHECKLIST.md`。
 
 ## 你的职责
 
