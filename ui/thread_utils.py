@@ -11,6 +11,7 @@ finished 时再释放。此前 main_window_helpers 用 `window._migration_worker
 from __future__ import annotations
 
 import logging
+import weakref
 from typing import Optional
 
 from PySide6.QtCore import QThread
@@ -26,18 +27,35 @@ def track_thread(thread: QThread) -> QThread:
     返回同一个 thread，方便链式使用：`track_thread(worker).start()`。
     """
     _ACTIVE_THREADS.add(thread)
+    ref = weakref.ref(thread)
 
     def _release():
-        _ACTIVE_THREADS.discard(thread)
-        thread.deleteLater()
+        obj = ref()
+        if obj is not None:
+            _ACTIVE_THREADS.discard(obj)
+            try:
+                obj.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _on_destroyed(_obj=None):
+        obj = ref()
+        if obj is not None:
+            _ACTIVE_THREADS.discard(obj)
 
     thread.finished.connect(_release)
-    # Why 兜底：若调用方登记后因异常从未 start()，finished 永远不发射，
-    # 这条强引用会变成永久僵尸。对象被销毁时（无论何种原因）都释放。
-    thread.destroyed.connect(lambda _obj=None: _ACTIVE_THREADS.discard(thread))
+    # 使用 weakref 避免 destroyed 槽反向强引用 thread 造成引用环泄漏
+    thread.destroyed.connect(_on_destroyed)
     return thread
 
 
 def active_thread_count() -> int:
     """当前仍在运行的受管线程数（用于诊断与测试）。"""
-    return sum(1 for t in list(_ACTIVE_THREADS) if t.isRunning())
+    count = 0
+    for t in list(_ACTIVE_THREADS):
+        try:
+            if t.isRunning():
+                count += 1
+        except RuntimeError:
+            _ACTIVE_THREADS.discard(t)
+    return count

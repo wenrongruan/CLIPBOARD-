@@ -135,7 +135,9 @@ def qt_key_to_vk(event: QKeyEvent) -> int:
             fallback = _QT_KEY_TO_VK.get(qt_key, 0)
             if fallback:
                 return fallback
-            if event.spontaneous() and qt_key not in (0, Qt.Key_unknown):
+            # 仅当事件文本明确对应 A/a 键时才映射为 kVK_ANSI_A(65)，
+            # 避免将未知功能键/多媒体键误发送为字母 A。
+            if event.spontaneous() and (event.text() or "").lower() == "a":
                 return 65
     return _QT_KEY_TO_VK.get(qt_key, 0)
 
@@ -296,6 +298,13 @@ class ScreenCanvas(QWidget):
     def mouseMoveEvent(self, ev) -> None:
         if not self._can_control():
             return
+        # 可见窗口未激活时禁止悬停劫持远端光标；同时尊重接收端刚夺权后的短暂冷却
+        win = self.window()
+        if win is not None and win.isVisible() and not win.isActiveWindow():
+            return
+        until = getattr(self.service, "_remote_leave_until", 0.0)
+        if isinstance(until, (int, float)) and time.monotonic() < until:
+            return
         norm = map_point_to_normalized(
             ev.position(), self.image_rect(), clamp=bool(self._pressed_buttons)
         )
@@ -319,6 +328,9 @@ class ScreenCanvas(QWidget):
     def _handle_mouse_press(self, ev) -> None:
         if not self._can_control():
             return
+        # 显式点击画面表示用户主动接管，清除接收端夺权冷却
+        if hasattr(self.service, "_remote_leave_until"):
+            self.service._remote_leave_until = 0.0
         btn = _QT_MOUSE_BUTTON.get(ev.button())
         if btn is None:
             return
@@ -398,7 +410,9 @@ class ScreenCanvas(QWidget):
         if not self._pressed_buttons:
             self._move_timer.stop()
             self._pending_norm = None
-            self.service.window_leave()
+            # 若画布仍保有键盘焦点（例如鼠标移到工具栏但正在打字），延后至 focusOutEvent 才释放会话
+            if not self.hasFocus():
+                self.service.window_leave()
         super().leaveEvent(ev)
 
     def focusOutEvent(self, ev) -> None:
@@ -659,6 +673,8 @@ class LanScreenWindow(QMainWindow):
         super().changeEvent(ev)
 
     def closeEvent(self, ev) -> None:
+        if self.isFullScreen():
+            self.showNormal()
         if not self.service.stopping:
             self.service.close_screen_viewer(notify_peer=True)
         ev.accept()

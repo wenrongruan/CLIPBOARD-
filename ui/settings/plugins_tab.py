@@ -1,19 +1,23 @@
 """插件管理 Tab：已安装列表 + 插件商店（非 App Store 构建）。"""
 
+import hashlib
 import logging
 import io
 import json
+import os
 import re
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton,
     QScrollArea, QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid as _is_qt_valid
 
 from config import (
     IS_APPSTORE_BUILD, get_config_dir, get_user_plugins_dir,
@@ -61,29 +65,80 @@ class _PluginInstallThread(QThread):
     installed = Signal(str)
     error = Signal(str, str)
 
-    def __init__(self, api_url: str, plugin_id: str, download_url: str, target_dir: str):
+    _MAX_ZIP_BYTES = 20 * 1024 * 1024          # 单包下载上限 20 MiB
+    _MAX_EXTRACTED_BYTES = 50 * 1024 * 1024    # 解压总大小上限 50 MiB
+    _MAX_ZIP_ENTRIES = 500                     # 单包文件条目上限
+
+    def __init__(
+        self,
+        api_url: str,
+        plugin_id: str,
+        download_url: str,
+        target_dir: str,
+        expected_sha256: str = "",
+    ):
         super().__init__()
         self._api_url = api_url.rstrip("/")
         self._plugin_id = plugin_id
         self._download_url = download_url
         self._target_dir = Path(target_dir)
+        self._expected_sha256 = (expected_sha256 or "").strip().lower()
 
-    def run(self):
+    def _resolve_and_validate_url(self) -> str:
+        raw = (self._download_url or "").strip()
+        if not raw:
+            raise ValueError("下载地址为空")
+        url = raw if raw.startswith(("http://", "https://")) else f"{self._api_url}/{raw.lstrip('/')}"
+        parsed = urlparse(url)
+        api_parsed = urlparse(self._api_url)
+        scheme = (parsed.scheme or "").lower()
+        insecure_ok = os.environ.get("SC_ALLOW_INSECURE_STORAGE") == "1"
+        if scheme != "https" and not (insecure_ok and scheme == "http"):
+            raise ValueError("仅允许通过 HTTPS 下载插件")
+        if parsed.username or parsed.password:
+            raise ValueError("下载地址不允许包含凭据信息")
+        host = (parsed.hostname or "").lower().rstrip(".")
+        api_host = (api_parsed.hostname or "").lower().rstrip(".")
+        if not host or not api_host:
+            raise ValueError("非法的插件下载地址")
+        if host != api_host and not host.endswith(f".{api_host}"):
+            raise ValueError(f"拒绝从不受信任的外部域名下载插件: {host}")
+        return url
+
+    def _download_zip_bytes(self, url: str) -> bytes:
         import httpx
 
+        timeout = httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=10.0)
+        with httpx.stream("GET", url, timeout=timeout, follow_redirects=False) as resp:
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            cl_header = resp.headers.get("content-length") if hasattr(resp, "headers") else None
+            if cl_header:
+                try:
+                    if int(cl_header) > self._MAX_ZIP_BYTES:
+                        raise ValueError("插件包体积超过 20 MB 安全上限")
+                except ValueError as exc:
+                    if "安全上限" in str(exc):
+                        raise
+            buf = bytearray()
+            for chunk in resp.iter_bytes(chunk_size=65536):
+                buf.extend(chunk)
+                if len(buf) > self._MAX_ZIP_BYTES:
+                    raise ValueError("插件包体积超过 20 MB 安全上限")
+            return bytes(buf)
+
+    def run(self):
         try:
+            if IS_APPSTORE_BUILD:
+                raise PermissionError("App Store 版本禁止安装外部插件")
             if not re.fullmatch(r"[A-Za-z0-9_-]+", self._plugin_id):
                 raise ValueError("插件 ID 不合法")
-            url = self._download_url if self._download_url.startswith("http") \
-                else f"{self._api_url}{self._download_url}"
-            resp = httpx.get(
-                url,
-                timeout=httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=10.0),
-                follow_redirects=True,
-            )
-            if resp.status_code != 200:
-                self.error.emit(self._plugin_id, f"HTTP {resp.status_code}")
-                return
+            url = self._resolve_and_validate_url()
+            zip_bytes = self._download_zip_bytes(url)
+            if self._expected_sha256:
+                actual_sha = hashlib.sha256(zip_bytes).hexdigest()
+                if actual_sha != self._expected_sha256:
+                    raise ValueError("插件包 SHA-256 校验失败，已拒绝安装")
 
             self._target_dir.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(
@@ -91,11 +146,21 @@ class _PluginInstallThread(QThread):
             ) as staging_name:
                 staging_dir = Path(staging_name).resolve()
                 staged_plugin = staging_dir / self._plugin_id
-                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-                    for member in zf.namelist():
-                        member_path = (staging_dir / member).resolve()
+                with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                    infos = zf.infolist()
+                    if len(infos) > self._MAX_ZIP_ENTRIES:
+                        raise ValueError("插件包文件数量过多，已拒绝安装")
+                    total_uncompressed = 0
+                    for info in infos:
+                        # 拒绝符号链接（Unix mode 0o120000）
+                        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                            raise ValueError(f"安全检查失败（禁止符号链接）: {info.filename}")
+                        total_uncompressed += max(0, info.file_size)
+                        if total_uncompressed > self._MAX_EXTRACTED_BYTES:
+                            raise ValueError("插件包解压体积超过 50 MB 安全上限")
+                        member_path = (staging_dir / info.filename).resolve()
                         if not member_path.is_relative_to(staged_plugin):
-                            raise ValueError(f"安全检查失败: {member}")
+                            raise ValueError(f"安全检查失败: {info.filename}")
                     zf.extractall(staging_dir)
                 manifest_path = staged_plugin / "manifest.json"
                 if not manifest_path.is_file():
@@ -284,10 +349,12 @@ class PluginsTab(QWidget):
         info_layout.setSpacing(2)
 
         name_label = QLabel(f"{info['name']} v{info['version']}")
+        name_label.setTextFormat(Qt.PlainText)
         name_label.setStyleSheet("font-weight: bold;")
         info_layout.addWidget(name_label)
 
         desc_label = QLabel(info["description"])
+        desc_label.setTextFormat(Qt.PlainText)
         desc_label.setStyleSheet(theme_style("color: $secondary; font-size: 12px;"))
         desc_label.setWordWrap(True)
         info_layout.addWidget(desc_label)
@@ -295,14 +362,17 @@ class PluginsTab(QWidget):
         status = info["status"]
         if status == "missing_deps":
             status_label = QLabel(t("plugin_missing_deps", deps=", ".join(info["missing_deps"])))
+            status_label.setTextFormat(Qt.PlainText)
             status_label.setStyleSheet(theme_style("color: $warning; font-size: 11px;"))
             info_layout.addWidget(status_label)
         elif status == "incompatible":
             status_label = QLabel(t("plugin_incompatible"))
+            status_label.setTextFormat(Qt.PlainText)
             status_label.setStyleSheet(theme_style("color: $danger; font-size: 11px;"))
             info_layout.addWidget(status_label)
         elif status == "error":
             status_label = QLabel(f"{t('plugin_error')}: {info['status_message']}")
+            status_label.setTextFormat(Qt.PlainText)
             status_label.setStyleSheet(theme_style("color: $danger; font-size: 11px;"))
             info_layout.addWidget(status_label)
 
@@ -335,6 +405,9 @@ class PluginsTab(QWidget):
 
     def _toggle_plugin(self, plugin_id: str, enabled: bool):
         set_plugin_enabled(plugin_id, enabled)
+        if self._plugin_manager:
+            self._plugin_manager.reload_plugins()
+            self._refresh_plugin_list()
 
     def _uninstall_plugin(self, plugin_id: str):
         if self._plugin_manager is None:
@@ -371,7 +444,6 @@ class PluginsTab(QWidget):
         thread = _StoreLoadThread(settings().cloud_api_url)
         thread.loaded.connect(self._on_store_loaded)
         thread.error.connect(self._on_store_error)
-        thread.finished.connect(thread.deleteLater)
         _track_thread(thread)
         self._store_thread = thread
         thread.start()
@@ -466,41 +538,65 @@ class PluginsTab(QWidget):
         )
         plugin_id = info["id"]
         download_url = info.get("download_url", f"/api/plugins/download/{plugin_id}")
+        expected_sha = info.get("sha256", "")
+        if not hasattr(self, "_install_buttons"):
+            self._install_buttons = {}
+        self._install_buttons[plugin_id] = install_btn
         install_btn.clicked.connect(
-            lambda checked=False, pid=plugin_id, url=download_url, btn=install_btn:
-                self._install_plugin(pid, url, btn)
+            lambda checked=False, pid=plugin_id, url=download_url, sha=expected_sha:
+                self._install_plugin(pid, url, sha)
         )
         row_layout.addWidget(install_btn)
 
         return row
 
-    def _install_plugin(self, plugin_id: str, download_url: str, btn: QPushButton):
-        btn.setEnabled(False)
-        btn.setText(t("plugin_installing"))
+    def _install_plugin(self, plugin_id: str, download_url: str, expected_sha: str = ""):
+        btn = getattr(self, "_install_buttons", {}).get(plugin_id)
+        if btn is not None and _is_qt_valid(btn):
+            btn.setEnabled(False)
+            btn.setText(t("plugin_installing"))
 
         thread = _PluginInstallThread(
-            settings().cloud_api_url, plugin_id, download_url, str(get_user_plugins_dir()),
+            settings().cloud_api_url,
+            plugin_id,
+            download_url,
+            str(get_user_plugins_dir()),
+            expected_sha256=expected_sha,
         )
-        thread.installed.connect(lambda pid: self._on_install_finished(pid, btn))
-        thread.error.connect(lambda pid, err: self._on_install_error(pid, err, btn))
-        thread.finished.connect(thread.deleteLater)
+        thread.installed.connect(self._on_install_finished)
+        thread.error.connect(self._on_install_error)
         _track_thread(thread)
         self._install_threads[plugin_id] = thread
         thread.start()
 
-    def _on_install_finished(self, plugin_id: str, btn: QPushButton):
+    def _on_install_finished(self, plugin_id: str):
         self._install_threads.pop(plugin_id, None)
-        btn.setText(t("plugin_installed_tag"))
+        if not _is_qt_valid(self):
+            return
+        btn = getattr(self, "_install_buttons", {}).get(plugin_id)
+        if btn is not None and _is_qt_valid(btn):
+            btn.setText(t("plugin_installed_tag"))
         if self._plugin_manager:
             self._plugin_manager.reload_plugins()
         self._refresh_plugin_list()
         self._load_store_plugins()
 
-    def _on_install_error(self, plugin_id: str, error_msg: str, btn: QPushButton):
+    def _on_install_error(self, plugin_id: str, error_msg: str):
         self._install_threads.pop(plugin_id, None)
-        btn.setEnabled(True)
-        btn.setText(t("plugin_install"))
+        if not _is_qt_valid(self):
+            return
+        btn = getattr(self, "_install_buttons", {}).get(plugin_id)
+        if btn is not None and _is_qt_valid(btn):
+            btn.setEnabled(True)
+            btn.setText(t("plugin_install"))
         QMessageBox.warning(self, t("plugin_install_failed"), error_msg)
+
+    def cleanup(self):
+        if self._plugin_manager is not None:
+            try:
+                self._plugin_manager.plugins_changed.disconnect(self._refresh_plugin_list)
+            except (RuntimeError, TypeError):
+                pass
 
     # ---- 通用 ----
 

@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 /// 本机在云端的身份：`device_id` / 展示名 / 平台。
@@ -35,7 +36,10 @@ class SecureDeviceIdStore implements DeviceIdStore {
   SecureDeviceIdStore({FlutterSecureStorage? storage})
       : _storage = storage ??
             const FlutterSecureStorage(
-              iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+              aOptions: AndroidOptions(resetOnError: true),
+              iOptions: IOSOptions(
+                accessibility: KeychainAccessibility.first_unlock_this_device,
+              ),
             );
 
   static const _key = 'device_id';
@@ -43,11 +47,15 @@ class SecureDeviceIdStore implements DeviceIdStore {
 
   @override
   Future<String> getOrCreate() async {
-    final existing = await _storage.read(key: _key);
-    if (existing != null && existing.isNotEmpty) return existing;
-    final created = generateDeviceId();
-    await _storage.write(key: _key, value: created);
-    return created;
+    try {
+      final existing = await _storage.read(key: _key);
+      if (existing != null && existing.isNotEmpty) return existing;
+      final created = generateDeviceId();
+      await _storage.write(key: _key, value: created);
+      return created;
+    } on PlatformException {
+      return generateDeviceId();
+    }
   }
 }
 

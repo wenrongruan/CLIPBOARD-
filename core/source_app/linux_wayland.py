@@ -57,17 +57,18 @@ class WaylandSourceAppProvider(SourceAppProvider):
         if not self._available:
             return SourceApp()
         try:
-            # 1) GNOME Shell.Eval
-            app = self._try_gnome()
-            if app is not None and not app.is_empty:
-                return app
+            # 缓存不可用的 D-Bus 后端（例如 GNOME 3.38+ 禁用 Eval、Sway/Hyprland 无 KWin），
+            # 避免每次复制在 Qt 主线程同步阻塞长达 2 秒。
+            if not getattr(self, "_gnome_disabled", False):
+                app = self._try_gnome()
+                if app is not None and not app.is_empty:
+                    return app
 
-            # 2) KDE KWin activeClient
-            app = self._try_kwin()
-            if app is not None and not app.is_empty:
-                return app
+            if not getattr(self, "_kwin_disabled", False):
+                app = self._try_kwin()
+                if app is not None and not app.is_empty:
+                    return app
 
-            # 3) 兜底
             return self._fallback()
         except Exception as e:
             logger.warning(f"Wayland get_current 失败: {e}")
@@ -89,7 +90,7 @@ class WaylandSourceAppProvider(SourceAppProvider):
             msg = self._new_method_call(addr, "Eval", "s", (script,))
             conn = self._open_dbus_connection(bus="SESSION")
             try:
-                reply = conn.send_and_get_reply(msg, timeout=1.0)
+                reply = conn.send_and_get_reply(msg, timeout=0.5)
             finally:
                 try:
                     conn.close()
@@ -98,10 +99,14 @@ class WaylandSourceAppProvider(SourceAppProvider):
 
             body = reply.body if reply is not None else None
             if not body:
+                self._gnome_disabled = True
                 return None
             success = bool(body[0]) if len(body) >= 1 else False
             payload = body[1] if len(body) >= 2 else ""
-            if not success or not payload:
+            if not success:
+                self._gnome_disabled = True
+                return None
+            if not payload:
                 return None
 
             # Eval 返回 JSON 字符串，这里是简单文本，直接按行拆
@@ -124,7 +129,8 @@ class WaylandSourceAppProvider(SourceAppProvider):
                 window_title=title,
             )
         except Exception as e:
-            logger.debug(f"GNOME Shell.Eval 失败: {e}")
+            self._gnome_disabled = True
+            logger.debug(f"GNOME Shell.Eval 不可用，已停用本会话探测: {e}")
             return None
 
     # --- KDE ----------------------------------------------------------
@@ -139,7 +145,7 @@ class WaylandSourceAppProvider(SourceAppProvider):
             msg = self._new_method_call(addr, "activeClient", "", ())
             conn = self._open_dbus_connection(bus="SESSION")
             try:
-                reply = conn.send_and_get_reply(msg, timeout=1.0)
+                reply = conn.send_and_get_reply(msg, timeout=0.5)
             finally:
                 try:
                     conn.close()
@@ -168,5 +174,6 @@ class WaylandSourceAppProvider(SourceAppProvider):
                 window_title=title,
             )
         except Exception as e:
-            logger.debug(f"KWin activeClient 失败: {e}")
+            self._kwin_disabled = True
+            logger.debug(f"KWin activeClient 不可用，已停用本会话探测: {e}")
             return None

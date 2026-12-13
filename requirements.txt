@@ -19,6 +19,7 @@ python-xlib >= 0.33; sys_platform == "linux"
 jeepney >= 0.8; sys_platform == "linux"
 
 # LAN device discovery, per-device TLS certificates, and H.264 remote screen streaming (desktop installers).
-zeroconf>=0.132,<1
-cryptography>=42
+zeroconf>=0.132,<1; sys_platform == "darwin" or sys_platform == "win32"
+ifaddr>=0.2.0,<1; sys_platform == "darwin" or sys_platform == "win32"
+cryptography>=42; sys_platform == "darwin" or sys_platform == "win32"
 av>=13,<17; sys_platform == "darwin" or sys_platform == "win32"

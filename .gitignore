@@ -32,6 +32,8 @@ clipboard.db
 # macOS App Store 构建产物与敏感文件
 *.pkg
 *.provisionprofile
+.env.release
+profiles/
 upload.sh
 .venv_appstore/
 .venv_windows/

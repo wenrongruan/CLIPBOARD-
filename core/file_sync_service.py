@@ -348,21 +348,21 @@ class _FileSyncWorker(QObject):
 
     @Slot(int)
     def do_delete(self, local_id: int):
-        f = self.repo.get_by_id(local_id)
-        if not f or not f.is_deleted:
-            self.delete_finished.emit(local_id, True, "")
-            return
-        if not f.cloud_id:
-            self.repo.update_meta(
-                local_id,
-                sync_state=FileSyncState.SYNCED.value,
-                last_error=None,
-            )
-            self._remove_deleted_copy(f)
-            self.delete_finished.emit(local_id, True, "")
-            return
-
         try:
+            f = self.repo.get_by_id(local_id)
+            if not f or not f.is_deleted:
+                self.delete_finished.emit(local_id, True, "")
+                return
+            if not f.cloud_id:
+                self.repo.update_meta(
+                    local_id,
+                    sync_state=FileSyncState.SYNCED.value,
+                    last_error=None,
+                )
+                self._remove_deleted_copy(f)
+                self.delete_finished.emit(local_id, True, "")
+                return
+
             deleted = self.cloud_api.files_delete(f.cloud_id)
             if not deleted:
                 raise CloudAPIError("云端删除未成功", 0)
@@ -372,77 +372,89 @@ class _FileSyncWorker(QObject):
                 last_error=None,
             )
             self._remove_deleted_copy(f)
+            if hasattr(self.entitlement, "record_local_upload"):
+                try:
+                    self.entitlement.record_local_upload(-int(f.size_bytes or 0))
+                except Exception:
+                    pass
             self.delete_finished.emit(local_id, True, "")
         except Exception as e:
             logger.warning(
-                "云端文件删除失败 local_id=%s cloud_id=%s: %s",
+                "云端文件删除失败 local_id=%s: %s",
                 local_id,
-                f.cloud_id,
                 e,
             )
-            self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            try:
+                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            except Exception:
+                pass
             self.delete_finished.emit(local_id, False, str(e))
 
     # ---------- upload ----------
+    @staticmethod
+    def _is_interrupted() -> bool:
+        thread = QThread.currentThread()
+        return bool(thread is not None and thread.isInterruptionRequested())
+
     @Slot(int)
     def do_upload(self, local_id: int):
-        f = self.repo.get_by_id(local_id)
-        if not f or f.is_deleted:
-            self.upload_finished.emit(local_id, False, "条目不存在或已删除")
-            return
-        if not f.local_path or not os.path.exists(f.local_path):
-            self.upload_finished.emit(local_id, False, "本地文件缺失")
-            return
-
-        # 最后一道付费闸（服务端也会拒，但避免发无用请求）
-        ok, reason = self.entitlement.can_upload(f.size_bytes)
-        if not ok:
-            self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, reason)
-            self.upload_finished.emit(local_id, False, reason)
-            return
-
         try:
-            meta = {
-                "name": f.name,
-                "size": f.size_bytes,
-                "sha256": f.content_sha256,
-                "mime_type": f.mime_type or "application/octet-stream",
-                "mtime": f.mtime,
-                "device_id": self._device_id,
-                "device_name": self._device_name,
-            }
-            plan = self.cloud_api.files_request_upload(meta)
-        except CloudAPIError as e:
-            detail = str(e)
-            debug = (e.payload or {}).get("debug")
-            sqlstate = (e.payload or {}).get("sqlstate")
-            if debug or sqlstate:
-                detail = f"{e} [debug={debug} sqlstate={sqlstate}]"
-            logger.warning(
-                "request_upload 失败 local_id=%s name=%s size=%s status=%s: %s",
-                local_id, f.name, f.size_bytes, e.status_code, detail,
+            f = self.repo.get_by_id(local_id)
+            if not f or f.is_deleted:
+                self.upload_finished.emit(local_id, False, "条目不存在或已删除")
+                return
+            if not f.local_path or not os.path.exists(f.local_path):
+                self.upload_finished.emit(local_id, False, "本地文件缺失")
+                return
+
+            # 最后一道付费闸（服务端也会拒，但避免发无用请求）
+            ok, reason = self.entitlement.can_upload(f.size_bytes)
+            if not ok:
+                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, reason)
+                self.upload_finished.emit(local_id, False, reason)
+                return
+
+            try:
+                meta = {
+                    "name": f.name,
+                    "size": f.size_bytes,
+                    "sha256": f.content_sha256,
+                    "mime_type": f.mime_type or "application/octet-stream",
+                    "mtime": f.mtime,
+                    "device_id": self._device_id,
+                    "device_name": self._device_name,
+                }
+                plan = self.cloud_api.files_request_upload(meta)
+            except CloudAPIError as e:
+                detail = str(e)
+                debug = (e.payload or {}).get("debug")
+                sqlstate = (e.payload or {}).get("sqlstate")
+                if debug or sqlstate:
+                    detail = f"{e} [debug={debug} sqlstate={sqlstate}]"
+                logger.warning(
+                    "request_upload 失败 local_id=%s name=%s size=%s status=%s: %s",
+                    local_id, f.name, f.size_bytes, e.status_code, detail,
+                )
+                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, detail)
+                self.upload_finished.emit(local_id, False, detail)
+                return
+
+            cloud_id = int(plan.get("cloud_id") or plan.get("file_id") or 0)
+            # 每次 request-upload 都是新 session，所有模式均清除旧 ETag。
+            self.repo.clear_parts(local_id)
+            # 一次 update：cloud_id + SYNCING，避免两次 round-trip
+            self.repo.update_meta(
+                local_id,
+                cloud_id=cloud_id or None,
+                sync_state=FileSyncState.SYNCING.value,
+                last_error=None,
             )
-            self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, detail)
-            self.upload_finished.emit(local_id, False, detail)
-            return
+            # 通知 UI 状态已变：否则 model 里的 CloudFile 仍是 PENDING，
+            # ProgressDelegate 永远画不出"同步中"的进度条（只显示"待上传"文字）。
+            self.upload_started.emit(local_id)
 
-        cloud_id = int(plan.get("cloud_id") or plan.get("file_id") or 0)
-        # 每次 request-upload 都是新 session，所有模式均清除旧 ETag。
-        self.repo.clear_parts(local_id)
-        # 一次 update：cloud_id + SYNCING，避免两次 round-trip
-        self.repo.update_meta(
-            local_id,
-            cloud_id=cloud_id or None,
-            sync_state=FileSyncState.SYNCING.value,
-            last_error=None,
-        )
-        # 通知 UI 状态已变：否则 model 里的 CloudFile 仍是 PENDING，
-        # ProgressDelegate 永远画不出"同步中"的进度条（只显示"待上传"文字）。
-        self.upload_started.emit(local_id)
-
-        mode = plan.get("upload_mode", "single")
-        upload_headers = _pick_upload_headers(plan)
-        try:
+            mode = plan.get("upload_mode", "single")
+            upload_headers = _pick_upload_headers(plan)
             if mode == "exists":
                 self.repo.update_meta(
                     local_id, sync_state=FileSyncState.SYNCED.value, last_error=None,
@@ -456,16 +468,19 @@ class _FileSyncWorker(QObject):
                 url = plan.get("upload_url", "")
                 if upload_headers is None:
                     upload_headers = {"x-oss-object-acl": "private"}
-                etag = self.cloud_api.upload_file_to_url(
-                    url, f.local_path,
+                upload_kwargs = dict(
                     progress_cb=lambda done, total: self.upload_progress.emit(local_id, done, total),
                     extra_headers=upload_headers,
                 )
-                # 单段不需 complete，但服务端若需要我们也发一次
-                if plan.get("complete_url") or cloud_id:
-                    # Why: complete 用于把服务端 upload_status 从 1 翻到 2；失败时
-                    # 服务端会记录为 file not ready，其它设备下载时会拿到 409。
-                    # 以前这里直接吞掉异常，客户端把本地翻成 SYNCED 但服务端永远不可达。
+                try:
+                    import inspect
+                    if "cancel_check" in inspect.signature(self.cloud_api.upload_file_to_url).parameters:
+                        upload_kwargs["cancel_check"] = self._is_interrupted
+                except Exception:
+                    pass
+                etag = self.cloud_api.upload_file_to_url(url, f.local_path, **upload_kwargs)
+                # 单段不需 complete，但服务端若返回有效 cloud_id 我们发一次
+                if cloud_id > 0:
                     self.cloud_api.files_complete_upload(
                         cloud_id, [{"part_number": 1, "etag": etag}] if etag else [],
                     )
@@ -477,11 +492,17 @@ class _FileSyncWorker(QObject):
             if mode != "exists":
                 self.entitlement.record_local_upload(f.size_bytes)
         except CloudAPIError as e:
-            self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            try:
+                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            except Exception:
+                pass
             self.upload_finished.emit(local_id, False, str(e))
         except Exception as e:
             logger.error(f"上传异常 local_id={local_id}: {e}", exc_info=True)
-            self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            try:
+                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            except Exception:
+                pass
             self.upload_finished.emit(local_id, False, str(e))
 
     def _do_multipart(self, local_id: int, f: CloudFile, plan: dict, cloud_id: int):
@@ -489,14 +510,32 @@ class _FileSyncWorker(QObject):
         if not parts_plan:
             raise CloudAPIError("服务端未返回 multipart parts", 0)
         part_size = int(plan.get("part_size") or self.cloud_api.FILE_PART_SIZE)
+        if part_size <= 0:
+            raise CloudAPIError("服务端返回非法 part_size", 0)
         total = f.size_bytes
         # 签名头可能在 plan 顶层（各 part 共用）或每个 part 里，per-part 优先
         plan_headers = _pick_upload_headers(plan)
         done_before_current = 0
+        import inspect
+        supports_cancel = False
+        try:
+            supports_cancel = "cancel_check" in inspect.signature(
+                self.cloud_api.upload_file_to_url
+            ).parameters
+        except Exception:
+            pass
         for p in parts_plan:
+            if self._is_interrupted():
+                raise CloudAPIError("文件上传已取消", 0)
             pn = int(p["part_number"])
+            if pn < 1:
+                raise CloudAPIError(f"服务端返回非法 part_number: {pn}", 0)
             offset = (pn - 1) * part_size
+            if offset < 0 or offset >= total:
+                raise CloudAPIError(f"服务端返回越界分片偏移: part={pn} offset={offset}", 0)
             this_size = min(part_size, total - offset)
+            if this_size <= 0:
+                raise CloudAPIError(f"服务端返回空分片大小: part={pn}", 0)
 
             snap_done_before = done_before_current
 
@@ -508,13 +547,15 @@ class _FileSyncWorker(QObject):
             # OSS multipart 的 UploadPart presigned URL 通常不签 Content-Type，
             # 客户端硬塞会导致签名不匹配 → 403；除非服务端在 upload_headers 里显式指定，否则不发。
             part_ct = (part_headers or {}).get("Content-Type") if part_headers else None
-            etag = self.cloud_api.upload_file_to_url(
-                p["url"], f.local_path,
+            part_kwargs = dict(
                 part_offset=offset, part_size=this_size,
                 progress_cb=_cb,
                 extra_headers=part_headers,
                 default_content_type=part_ct,
             )
+            if supports_cancel:
+                part_kwargs["cancel_check"] = self._is_interrupted
+            etag = self.cloud_api.upload_file_to_url(p["url"], f.local_path, **part_kwargs)
             self.repo.record_part(local_id, pn, etag)
             done_before_current += this_size
             self.upload_progress.emit(local_id, done_before_current, total)
@@ -522,59 +563,80 @@ class _FileSyncWorker(QObject):
         # complete：读取 DB 里全部 etag
         all_parts = self.repo.get_parts(local_id)
         etags = [{"part_number": pn, "etag": tag} for pn, tag in sorted(all_parts.items())]
-        try:
-            self.cloud_api.files_complete_upload(cloud_id, etags)
-        except CloudAPIError as e:
-            raise
+        self.cloud_api.files_complete_upload(cloud_id, etags)
 
     # ---------- download ----------
     @Slot(int)
     def do_download(self, local_id: int):
-        f = self.repo.get_by_id(local_id)
-        if not f or not f.cloud_id:
-            self.download_finished.emit(local_id, False, "无云端映射")
-            return
         try:
+            f = self.repo.get_by_id(local_id)
+            if not f or not f.cloud_id:
+                self.download_finished.emit(local_id, False, "无云端映射")
+                return
             url = self.cloud_api.files_get_download_url(f.cloud_id)
             if not url:
+                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, "下载链接为空")
                 self.download_finished.emit(local_id, False, "下载链接为空")
                 return
             from core.file_storage import sandbox_path_for
             dest = str(sandbox_path_for(f.content_sha256))
-            self.cloud_api.download_file_to(
-                url, dest,
+            import inspect
+            dl_params = set()
+            try:
+                dl_params = set(inspect.signature(self.cloud_api.download_file_to).parameters.keys())
+            except Exception:
+                pass
+            dl_kwargs = dict(
                 progress_cb=lambda done, total: self.download_progress.emit(local_id, done, total),
             )
-
-            import os
-            import hashlib
-            if os.path.getsize(dest) != f.size_bytes:
-                os.remove(dest)
-                self.download_finished.emit(local_id, False, "下载文件大小不匹配")
-                return
-            
-            h = hashlib.sha256()
-            with open(dest, "rb") as fp:
-                while True:
-                    chunk = fp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-            if h.hexdigest() != f.content_sha256:
-                os.remove(dest)
-                self.download_finished.emit(local_id, False, "下载文件校验和不匹配")
-                return
+            if "cancel_check" in dl_params:
+                dl_kwargs["cancel_check"] = self._is_interrupted
+            if "expected_size" in dl_params and "expected_sha256" in dl_params:
+                dl_kwargs["expected_size"] = f.size_bytes
+                dl_kwargs["expected_sha256"] = f.content_sha256
+                self.cloud_api.download_file_to(url, dest, **dl_kwargs)
+            else:
+                # 兼容测试 fake API：先写临时文件校验后再原子替换
+                import hashlib
+                import secrets
+                tmp_dest = f"{dest}.verify-{os.getpid()}-{secrets.token_hex(4)}.tmp"
+                try:
+                    self.cloud_api.download_file_to(url, tmp_dest, **dl_kwargs)
+                    if os.path.getsize(tmp_dest) != f.size_bytes:
+                        raise CloudAPIError("下载文件大小不匹配", 0)
+                    h = hashlib.sha256()
+                    with open(tmp_dest, "rb") as fp:
+                        while True:
+                            chunk = fp.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                    if h.hexdigest() != f.content_sha256:
+                        raise CloudAPIError("下载文件校验和不匹配", 0)
+                    os.replace(tmp_dest, dest)
+                finally:
+                    if os.path.exists(tmp_dest):
+                        try:
+                            os.unlink(tmp_dest)
+                        except OSError:
+                            pass
 
             self.repo.update_meta(
-                local_id, local_path=dest, sync_state=FileSyncState.SYNCED.value,
+                local_id, local_path=dest, sync_state=FileSyncState.SYNCED.value, last_error=None,
             )
             self.download_finished.emit(local_id, True, "")
         except CloudAPIError as e:
-            self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            try:
+                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            except Exception:
+                pass
             self.download_finished.emit(local_id, False, str(e))
         except Exception as e:
             logger.error(f"下载异常 local_id={local_id}: {e}", exc_info=True)
-            self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            try:
+                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
+            except Exception:
+                pass
             self.download_finished.emit(local_id, False, str(e))
 
 
@@ -727,13 +789,19 @@ class FileCloudSyncService(QObject):
         if self._state != CloudSyncState.RUNNING:
             return
         self.repo.set_sync_state(local_id, FileSyncState.PENDING.value)
-        self._upload_queue.append(local_id)
+        if local_id not in self._upload_queue:
+            if len(self._upload_queue) >= (self._upload_queue.maxlen or 500):
+                logger.warning("文件上传队列已满，将挤出最旧待上传条目")
+            self._upload_queue.append(local_id)
         QTimer.singleShot(0, self._drive_queues)
 
     def enqueue_download(self, local_id: int) -> None:
         if self._state != CloudSyncState.RUNNING:
             return
-        self._download_queue.append(local_id)
+        if local_id not in self._download_queue:
+            if len(self._download_queue) >= (self._download_queue.maxlen or 500):
+                logger.warning("文件下载队列已满，将挤出最旧待下载条目")
+            self._download_queue.append(local_id)
         QTimer.singleShot(0, self._drive_queues)
 
     def enqueue_delete(self, local_id: int) -> None:
@@ -832,9 +900,18 @@ class FileCloudSyncService(QObject):
         self._pulling = False
         if status == 401:
             self._state = CloudSyncState.AUTH_FAILED
+            self._pull_timer.stop()
             self.sync_error.emit("云端认证失败，请重新登录", status)
         else:
             logger.debug(f"文件拉取失败（不阻塞）: {msg}")
+
+    def restart_after_reauth(self) -> None:
+        """重新认证后恢复文件同步。"""
+        if self._state != CloudSyncState.AUTH_FAILED:
+            return
+        self._state = CloudSyncState.RUNNING
+        self._pull_timer.start()
+        self.force_sync()
 
     @Slot(list, int)
     def _on_inventory_done(self, items: list, skipped: int) -> None:

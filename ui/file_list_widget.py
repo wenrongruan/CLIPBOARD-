@@ -123,6 +123,7 @@ class FileListWidget(QWidget):
         self._import_generation = 0
         self._account_identifier = self._current_account()
         self._closing = False
+        self._suspended = False
         self._services_connected = False
         self._executor: ThreadPoolExecutor | None = None
         self._open_done.connect(self._on_open_ready)
@@ -291,6 +292,7 @@ class FileListWidget(QWidget):
 
     def suspend_services(self) -> None:
         """账号切换前取消导入并停止接收旧服务结果。"""
+        self._suspended = True
         self._cancel_imports()
         self._disconnect_signals()
         self.model.load([])
@@ -320,6 +322,7 @@ class FileListWidget(QWidget):
             self.sync_service = sync_service
             self.entitlement = entitlement
             self.cloud_api = cloud_api
+        self._suspended = False
         if not self._services_connected:
             self._connect_signals()
         self.setEnabled(True)
@@ -379,6 +382,8 @@ class FileListWidget(QWidget):
             self._inventory_timer.start(0)
 
     def _refresh_inventory(self):
+        if self._closing or self._suspended:
+            return
         if not self.sync_service.refresh_inventory():
             self._show_sync_status("云端文件刷新暂不可用，请确认已登录且文件同步已启动。")
             return
@@ -540,7 +545,7 @@ class FileListWidget(QWidget):
                 self._start_import(p)
 
     def _start_import(self, path: str):
-        if self._closing:
+        if self._closing or self._suspended:
             return
         if self._current_account() != self._account_identifier:
             self._show_sync_status("账号已切换，请重新打开文件页后导入。")
@@ -597,14 +602,15 @@ class FileListWidget(QWidget):
             elif thread.result is not None:
                 self._cleanup_import_result(thread.result)
         self._drain_orphan_imports()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
         return stopped
 
     def closeEvent(self, event):
         if not self.stop_imports():
             event.ignore()
             return
-        if self._executor is not None:
-            self._executor.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
     def _cleanup_import_result(self, f: CloudFile) -> None:
@@ -627,7 +633,7 @@ class FileListWidget(QWidget):
                 logger.warning("清理过期导入副本失败", exc_info=True)
 
     def _after_import(self, f, err: str, thread: _ImportWorker):
-        if (self._closing or thread.generation != self._import_generation
+        if (self._closing or self._suspended or thread.generation != self._import_generation
                 or thread.account_identifier != self._current_account()
                 or thread.account_identifier != self._account_identifier
                 or not getattr(self.cloud_api, "is_authenticated", False)):
@@ -666,6 +672,11 @@ class FileListWidget(QWidget):
 
     def _on_double_click(self, index):
         f = self.model.file_at(index.row())
+        if not f or f.is_deleted:
+            return
+        self._open_file(f)
+
+    def _open_file(self, f: CloudFile):
         if not f or f.is_deleted:
             return
         if self._has_local_copy(f):
@@ -713,6 +724,7 @@ class FileListWidget(QWidget):
         f = self.model.file_at(idx.row())
         if not f:
             return
+        file_id = f.id
         menu = QMenu(self)
         if f.is_deleted:
             if f.sync_state == FileSyncState.ERROR.value:
@@ -721,7 +733,7 @@ class FileListWidget(QWidget):
             menu.exec(self.table.viewport().mapToGlobal(pos))
             return
         open_act = menu.addAction("打开")
-        open_act.triggered.connect(lambda: self._on_double_click(idx))
+        open_act.triggered.connect(lambda: self._open_file_by_id(file_id))
         if self._has_local_copy(f):
             reveal_act = menu.addAction("在 Finder/资源管理器中显示")
             reveal_act.triggered.connect(
@@ -739,6 +751,13 @@ class FileListWidget(QWidget):
         del_act = menu.addAction("删除此文件（本地 + 云端）")
         del_act.triggered.connect(lambda: self._delete_file(f))
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _open_file_by_id(self, file_id: int | None):
+        if not file_id:
+            return
+        current = self.repo.get_by_id(file_id)
+        if current is not None and not current.is_deleted:
+            self._open_file(current)
 
     def _delete_file(self, f: CloudFile):
         self._delete_files([f])

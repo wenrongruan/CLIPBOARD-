@@ -21,7 +21,15 @@ BUNDLE_ID="com.wenrongruan.sharedclipboard"
 CONTAINER_PATH="$HOME/Library/Containers/${BUNDLE_ID}"
 APP_SUPPORT_PATH="$HOME/Library/Application Support/SharedClipboard"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-EXPECTED_VERSION=$(cd "$SCRIPT_DIR" && python3 -c "from config import APP_VERSION; print(APP_VERSION)" 2>/dev/null || echo "0.0.0")
+PYTHON_BIN=$(command -v python3.11 || command -v python3 || true)
+EXPECTED_VERSION=""
+if [ -n "$PYTHON_BIN" ]; then
+    EXPECTED_VERSION=$(cd "$SCRIPT_DIR" && "$PYTHON_BIN" -c "from config import APP_VERSION; print(APP_VERSION)" 2>/dev/null || true)
+fi
+if [ -z "$EXPECTED_VERSION" ] || [ "$EXPECTED_VERSION" = "0.0.0" ]; then
+    echo "错误: 无法从 config.py 读取有效的 APP_VERSION（得到: '${EXPECTED_VERSION}'）"
+    exit 1
+fi
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 PASS_COUNT=0; FAIL_COUNT=0; WARN_COUNT=0
@@ -72,6 +80,27 @@ input_monitor_desc=$(/usr/libexec/PlistBuddy -c "Print :NSInputMonitoringUsageDe
 [ -n "$input_monitor_desc" ] \
     && pass "NSInputMonitoringUsageDescription 已声明" \
     || fail "NSInputMonitoringUsageDescription 缺失"
+
+sudden_term=$(/usr/libexec/PlistBuddy -c "Print :NSSupportsSuddenTermination" "$INFO_PLIST" 2>/dev/null || true)
+[ "$sudden_term" = "false" ] \
+    && pass "NSSupportsSuddenTermination = false" \
+    || fail "NSSupportsSuddenTermination = '$sudden_term' (期望 false，否则退出时无法安全完成 WAL checkpoint)"
+
+# 校验 App Store 包内不含被排除的 LAN/桌面底层模块源码或二进制
+for forbidden_rel in \
+    "Contents/Resources/core/lan" \
+    "Contents/Frameworks/core/lan" \
+    "Contents/Resources/ui/lan_screen_window.py" \
+    "Contents/Resources/ui/lan_screen_banner.py" \
+    "Contents/Frameworks/av" \
+    "Contents/Frameworks/zeroconf" \
+    "Contents/Frameworks/cryptography"
+do
+    if [ -e "$APP_BUNDLE/$forbidden_rel" ]; then
+        fail "App Store 包内检测到禁止打包的路径: $forbidden_rel"
+    fi
+done
+pass "App Store 包内未发现被排除的 LAN/av/zeroconf/cryptography 路径"
 
 PROFILE_PATH="$APP_BUNDLE/Contents/embedded.provisionprofile"
 [ -f "$PROFILE_PATH" ] \

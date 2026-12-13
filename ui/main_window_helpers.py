@@ -353,7 +353,7 @@ def run_database_migration(window):
 
 def show_settings_dialog(window, initial_tab: str = ""):
     """打开设置对话框,并把对话框结果应用回 window/config。"""
-    from .settings_dialog import SettingsDialog
+    from .settings import SettingsDialog
 
     # Why: 这里必须把 ctx 也透传过去。SettingsDialog 在 cloud_api 等显式参数为 None 时
     # 会从 ctx 上兜底拿；TeamTab 也会从 ctx 拿 cloud_api。早期版本只传 cloud_api 不传 ctx,
@@ -368,25 +368,35 @@ def show_settings_dialog(window, initial_tab: str = ""):
         initial_tab=initial_tab,
         ctx=getattr(window, "ctx", None),
     )
-    result = dialog.exec()
-    # 无论确认还是取消,都同步登录状态(用户可能在对话框中登录了云端)
-    dialog_cloud_api = dialog.get_cloud_api()
-    if dialog_cloud_api and dialog_cloud_api.is_authenticated:
-        window.cloud_api = dialog_cloud_api
-        if window.plugin_manager:
-            window.plugin_manager.set_cloud_client(window.cloud_api)
-        window.cloud_controller.bootstrap_cloud_sync_after_login()
-        window.cloud_controller.bootstrap_files_stack_after_login()
-    elif dialog_cloud_api and not dialog_cloud_api.is_authenticated:
-        window.cloud_controller.teardown_cloud_sync_after_logout()
-        window.cloud_api = None
-        if window.plugin_manager:
-            window.plugin_manager.set_cloud_client(None)
+    try:
+        result = dialog.exec()
+        # 无论确认还是取消,都同步登录状态(用户可能在对话框中登录了云端)
+        dialog_cloud_api = dialog.get_cloud_api()
+        if dialog_cloud_api and dialog_cloud_api.is_authenticated:
+            window.cloud_api = dialog_cloud_api
+            if window.plugin_manager:
+                window.plugin_manager.set_cloud_client(window.cloud_api)
+            window.cloud_controller.bootstrap_files_stack_after_login()
+            window.cloud_controller.bootstrap_cloud_sync_after_login()
+        elif (dialog_cloud_api and not dialog_cloud_api.is_authenticated) or (
+            dialog_cloud_api is None and window.cloud_api is not None
+        ):
+            window.cloud_controller.teardown_cloud_sync_after_logout()
+            window.cloud_api = None
+            if window.plugin_manager:
+                window.plugin_manager.set_cloud_client(None)
 
-    if result != QDialog.Accepted:
-        return
+        if result != QDialog.Accepted:
+            return
 
-    dlg_settings = dialog.get_settings()
+        dlg_settings = dialog.get_settings()
+    finally:
+        if hasattr(dialog, "cleanup"):
+            try:
+                dialog.cleanup()
+            except Exception:
+                pass
+        dialog.deleteLater()
     need_restart = False
     current_snapshot = settings()
 

@@ -109,6 +109,8 @@ class _LoginScreenState extends State<LoginScreen> {
                         controller: _password,
                         enabled: !_busy,
                         obscureText: _obscure,
+                        autocorrect: false,
+                        enableSuggestions: false,
                         textInputAction: TextInputAction.done,
                         autofillHints: [_isRegister ? AutofillHints.newPassword : AutofillHints.password],
                         onFieldSubmitted: (_) => _submit(),

@@ -45,21 +45,22 @@ def get_image_size(image_data: bytes) -> Tuple[int, int]:
 def compress_for_cloud(image_data: bytes, max_dimension: int = 2048) -> bytes:
     """
     压缩图片用于云端上传：
-    - 长边不超过 max_dimension 像素
+    - 长边不超过 max_dimension 像素（宽高下限为 1，防止极端长宽比崩溃）
     - 转换为 JPEG 格式（质量 85）
-    - RGBA/P/LA 模式转 RGB
+    - 任意非 RGB 模式统一经 _flatten_to_rgb 白底合成/转换
     """
-    # resize/convert 返回新 Image 对象，旧对象由栈变量自然释放；此处手动 close 避免大图内存驻留
     src = bytes_to_image(image_data)
     try:
         w, h = src.size
         current = src
         if max(w, h) > max_dimension:
             ratio = max_dimension / max(w, h)
-            resized = src.resize((int(w * ratio), int(h * ratio)), Image.LANCZOS)
+            new_w = max(1, int(w * ratio))
+            new_h = max(1, int(h * ratio))
+            resized = src.resize((new_w, new_h), Image.LANCZOS)
             current = resized
-        if current.mode in ('RGBA', 'P', 'LA'):
-            converted = current.convert('RGB')
+        if current.mode != "RGB":
+            converted = _flatten_to_rgb(current)
             if current is not src:
                 current.close()
             current = converted

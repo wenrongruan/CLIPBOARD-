@@ -77,7 +77,9 @@ class Candidate:
 
     @property
     def store_like(self) -> bool:
-        return (self.get_task_allow is False) and (not self.has_devices)
+        # Apple 签发的 Mac App Store Distribution Profile 通常省略 get-task-allow 字段（None），
+        # 仅开发 Profile 显式置 True。
+        return (self.get_task_allow is not True) and (not self.has_devices)
 
     def score(self, expected_app_id: str) -> tuple[int, int, int, int, int]:
         return (
@@ -122,7 +124,9 @@ def _iter_candidate_files(roots: list[Path]) -> Iterable[Path]:
                 yield resolved
 
 
-def _collect_candidates(bundle_id: str, team_id: str, roots: list[Path]) -> list[Candidate]:
+def _collect_candidates(
+    bundle_id: str, team_id: str, roots: list[Path], *, include_invalid: bool = False,
+) -> list[Candidate]:
     expected_app_id = f"{team_id}.{bundle_id}"
     candidates: list[Candidate] = []
     for file in _iter_candidate_files(roots):
@@ -156,6 +160,9 @@ def _collect_candidates(bundle_id: str, team_id: str, roots: list[Path]) -> list
             else None,
             has_devices=bool(profile.get("ProvisionedDevices")),
         )
+        if not include_invalid:
+            if candidate.expired or not _is_macos_profile(candidate.platforms) or not candidate.store_like:
+                continue
         candidates.append(candidate)
     candidates.sort(key=lambda item: item.score(expected_app_id), reverse=True)
     return candidates
@@ -178,7 +185,9 @@ def main() -> int:
     ]
     roots = [Path(p).expanduser() for p in args.roots] if args.roots else default_roots
 
-    candidates = _collect_candidates(args.bundle_id, args.team_id, roots)
+    candidates = _collect_candidates(
+        args.bundle_id, args.team_id, roots, include_invalid=args.all,
+    )
     if args.json:
         if args.all:
             print(json.dumps([c.to_dict() for c in candidates], ensure_ascii=False, indent=2))

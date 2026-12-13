@@ -117,6 +117,36 @@ class CloudFileRepository:
             logger.info("云文件本地索引已切换到当前账号")
         return switched
 
+    def clear_account_cache(self) -> None:
+        """显式登出时清空当前账号的云文件索引与本地沙盒缓存。"""
+        key_col = "`key`" if self._is_mysql else "key"
+        stale_files: list[tuple[str, str]] = []
+
+        def op(conn):
+            rows = self.db.fetch_all(
+                conn, "SELECT content_sha256, local_path FROM cloud_files", ()
+            )
+            for stale in rows:
+                if isinstance(stale, dict):
+                    stale_files.append(
+                        (stale.get("content_sha256") or "", stale.get("local_path") or "")
+                    )
+                else:
+                    stale_files.append((stale[0] or "", stale[1] or ""))
+            self.db.execute_write(conn, "DELETE FROM cloud_file_upload_parts", ())
+            self.db.execute_write(conn, "DELETE FROM cloud_files", ())
+            for mk in ("files_last_change_id", self._ACCOUNT_SCOPE_META_KEY):
+                self.db.execute_write(conn, f"DELETE FROM app_meta WHERE {key_col} = ?", (mk,))
+
+        self.db.execute_with_retry(op)
+        if stale_files:
+            from .file_storage import remove_from_container
+            for sha, local_path in stale_files:
+                try:
+                    remove_from_container(sha, local_path)
+                except (TypeError, ValueError):
+                    logger.debug("忽略无效的云文件缓存记录", exc_info=True)
+
     # ========== Files CRUD ==========
 
     def add_file(self, f: CloudFile) -> int:
@@ -146,6 +176,14 @@ class CloudFileRepository:
             return False
 
         def op(conn) -> bool:
+            # 若写入非空 cloud_id，先释放已被软删除旧行占用的相同 cloud_id，
+            # 防止用户删除文件后重新导入同 SHA 文件命中 exists 去重时触发 UNIQUE 冲突。
+            if "cloud_id" in fields and fields["cloud_id"]:
+                self.db.execute_write(
+                    conn,
+                    "UPDATE cloud_files SET cloud_id = NULL WHERE cloud_id = ? AND is_deleted = 1 AND id != ?",
+                    (fields["cloud_id"], file_id),
+                )
             assignments = ", ".join(f"{c} = ?" for c in cols)
             params = tuple(fields[c] for c in cols) + (file_id,)
             rowcount, _ = self.db.execute_write(

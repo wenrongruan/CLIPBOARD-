@@ -107,10 +107,15 @@ def decode_clip(kind, data):
     if kind == b"t":
         return "text", data.decode("utf-8")
     from PySide6.QtGui import QImage
-    if kind != b"i" or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+    if (
+        kind != b"i"
+        or len(data) < 24
+        or not data.startswith(b"\x89PNG\r\n\x1a\n")
+        or data[12:16] != b"IHDR"
+    ):
         raise ValueError("Invalid type")
     width, height = struct.unpack_from("!II", data, 16)
-    if width * height > MAX_PIXELS:
+    if width <= 0 or height <= 0 or width * height > MAX_PIXELS:
         raise ValueError("Image size")
     image = QImage.fromData(data, "PNG")
     if image.isNull():
@@ -260,22 +265,25 @@ class Network(threading.Thread):
 
         def accepted(reader, writer):
             try:
+                peername = writer.get_extra_info("peername")
+                ip = peername[0] if peername else ""
                 if self.peer:
                     identity.check_pin(writer, self.peer)
-                if not local_ip(writer.get_extra_info("peername")[0]) or streams.full():
+                if not ip or not local_ip(ip) or streams.full():
                     raise ValueError("Unexpected peer")
                 self.writers.append(writer)
-                streams.put_nowait((reader, writer))
+                streams.put_nowait((reader, writer, ip))
             except Exception:
                 writer.close()
 
         server = await asyncio.start_server(accepted, "0.0.0.0", self.port, ssl=self.tls,
                                             ssl_handshake_timeout=5, limit=4096)
-        async with server:
+        reader = writer = aux = out = None
+        ip = ""
+        try:
             self.report("listening", server.sockets[0].getsockname()[1])
             async with asyncio.timeout(None if self.peer else 90):
-                reader, writer = await streams.get()
-                ip = writer.get_extra_info("peername")[0]
+                reader, writer, ip = await streams.get()
                 if not self.peer:
                     server.close()
                     peer = await identity.pair(reader, writer, cert, True, self._confirm)
@@ -285,11 +293,15 @@ class Network(threading.Thread):
             async with asyncio.timeout(6):
                 token = secrets.token_bytes(32)
                 writer.write(token)
-                aux, out = await streams.get()
+                await writer.drain()
+                aux, out, _ = await streams.get()
                 if not secrets.compare_digest(await aux.readexactly(32), token):
                     raise ValueError("Unexpected channel")
+        finally:
+            # 仅关闭监听套接字，避免 Python 3.12+ 中 `async with server` 的 wait_closed()
+            # 在客户端连接尚未全部关闭前永久阻塞。
             server.close()
-            await self._session(reader, writer, aux, out, ip)
+        await self._session(reader, writer, aux, out, ip)
 
     async def _open(self, ip):
         if not local_ip(ip):

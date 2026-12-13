@@ -71,12 +71,21 @@ class Mac:
     def stop(self):
         self.physical_mods.clear()
         if self.pinned:
-            self.unpin(self.position())
+            try:
+                self.unpin(self.position())
+            except Exception:
+                self.pinned = False
+                try:
+                    q.CGAssociateMouseAndMouseCursorPosition(True)
+                except Exception:
+                    pass
         if self.tap is not None:
-            q.CGEventTapEnable(self.tap, False)
-            q.CFRunLoopRemoveSource(q.CFRunLoopGetMain(), self.source, q.kCFRunLoopCommonModes)
-            q.CFMachPortInvalidate(self.tap)
-            self.tap = self.source = None
+            try:
+                q.CGEventTapEnable(self.tap, False)
+                q.CFRunLoopRemoveSource(q.CFRunLoopGetMain(), self.source, q.kCFRunLoopCommonModes)
+                q.CFMachPortInvalidate(self.tap)
+            finally:
+                self.tap = self.source = None
 
     def _modifier_down(self, key, flags):
         down = bool(flags & FLAGS.get(key, 0))
@@ -126,12 +135,15 @@ class Mac:
         return event
 
     def bounds(self):
-        _, ids, count = q.CGGetActiveDisplayList(32, None, None)
+        err, ids, count = q.CGGetActiveDisplayList(32, None, None)
+        if err != 0 or not count:
+            return getattr(self, "_last_bounds", (0, 0, 0, 0))
         rect = q.CGDisplayBounds(ids[0])
         for display in ids[1:count]:
             rect = q.CGRectUnion(rect, q.CGDisplayBounds(display))
         x, y = int(rect.origin.x), int(rect.origin.y)
-        return x, y, x + int(rect.size.width) - 1, y + int(rect.size.height) - 1
+        self._last_bounds = (x, y, x + int(rect.size.width) - 1, y + int(rect.size.height) - 1)
+        return self._last_bounds
 
     def position(self):
         point = q.CGEventGetLocation(q.CGEventCreate(None))

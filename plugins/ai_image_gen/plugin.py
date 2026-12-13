@@ -3,6 +3,7 @@ AI 图片生成插件
 启动外部 chat_image_gen 应用，文字内容作为提示词，图片内容作为附件
 """
 
+import atexit
 import logging
 import os
 import shutil
@@ -63,14 +64,30 @@ def _locate_chat_image_gen():
     return None, None
 
 
+_PENDING_TEMP_LOCK = threading.Lock()
+_PENDING_TEMP_FILES: set[str] = set()
+
+
+def _cleanup_all_pending_temp_files() -> None:
+    with _PENDING_TEMP_LOCK:
+        paths = list(_PENDING_TEMP_FILES)
+        _PENDING_TEMP_FILES.clear()
+    for path in paths:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_all_pending_temp_files)
+
+
 def _schedule_temp_cleanup(paths: list[str], delay_seconds: int = 60) -> None:
-    """启动 daemon 线程，在 delay 后删除临时文件。
-    Why: subprocess.Popen 不等待，子进程读完临时文件就不再需要；不清理则
-    每次 AI 生图都会在系统 temp 目录留一份副本（含完整剪贴板内容），
-    长期运行会泄漏隐私。daemon 线程随主进程退出而终止。
-    """
+    """启动 daemon 线程，在 delay 后删除临时文件，并在进程退出时通过 atexit 兜底清理。"""
     if not paths:
         return
+    with _PENDING_TEMP_LOCK:
+        _PENDING_TEMP_FILES.update(paths)
 
     def _cleanup() -> None:
         time.sleep(delay_seconds)
@@ -79,8 +96,21 @@ def _schedule_temp_cleanup(paths: list[str], delay_seconds: int = 60) -> None:
                 os.unlink(path)
             except OSError:
                 pass
+            with _PENDING_TEMP_LOCK:
+                _PENDING_TEMP_FILES.discard(path)
 
     threading.Thread(target=_cleanup, daemon=True, name="ai_temp_cleanup").start()
+
+
+def _reap_process_async(proc: subprocess.Popen) -> None:
+    """后台回收子进程退出状态，避免 POSIX 上产生僵尸进程。"""
+    def _wait() -> None:
+        try:
+            proc.wait()
+        except Exception:
+            pass
+
+    threading.Thread(target=_wait, daemon=True, name="ai_image_gen_reaper").start()
 
 
 def _get_temp_dir() -> str:
@@ -158,6 +188,9 @@ class AIImageGenPlugin(PluginBase):
         ]
 
     def execute(self, action_id, item, progress_callback=None, cancel_check=None):
+        from config import IS_APPSTORE_BUILD
+        if IS_APPSTORE_BUILD:
+            return PluginResult(success=False, error_message="App Store 沙盒版本不支持启动外部脚本工具")
         if action_id == "open_app":
             return self._open_app(item, progress_callback)
         return PluginResult(success=False, error_message="未知操作")
@@ -170,8 +203,8 @@ class AIImageGenPlugin(PluginBase):
                 success=False,
                 error_message=(
                     "找不到 AI 图片工具（chat_image_gen）。"
-                    "请设置环境变量 CHAT_IMAGE_GEN_DIR 或在插件配置 "
-                    "ai_image_gen.json 中指定 chat_image_gen_dir。"
+                    "请设置环境变量 CHAT_IMAGE_GEN_DIR，或在插件设置中配置 chat_image_gen_dir"
+                    "（配置文件：plugins/ai_image_gen/config.json）。"
                 ),
             )
 
@@ -236,8 +269,8 @@ class AIImageGenPlugin(PluginBase):
             else:
                 return PluginResult(success=False, error_message="无可用内容")
 
-            # 启动外部进程（不等待）
-            subprocess.Popen(
+            # 启动外部进程（不等待，但在后台线程回收退出状态避免僵尸进程）
+            proc = subprocess.Popen(
                 cmd,
                 cwd=str(chat_dir),
                 env=child_env,
@@ -245,8 +278,9 @@ class AIImageGenPlugin(PluginBase):
                 if sys.platform == "win32"
                 else 0,
             )
+            _reap_process_async(proc)
 
-            # 子进程已开始读取临时文件；5 分钟后清理足够覆盖启动+读取窗口
+            # 子进程已开始读取临时文件；延迟清理 + atexit 兜底防止残留隐私数据
             _schedule_temp_cleanup(list(temp_files))
 
             # Why: action=NONE 表示不触碰剪贴板/UI，text_content 不会被消费；

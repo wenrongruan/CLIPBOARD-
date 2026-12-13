@@ -171,6 +171,61 @@ class CloudLifecycleController(QObject):
             return False
         return True
 
+    def _ensure_entitlement_service(self):
+        parent = self._parent
+        if parent.entitlement_service is None:
+            from core.entitlement_service import get_entitlement_service
+            parent.entitlement_service = get_entitlement_service(
+                cloud_api=parent.cloud_api, repository=parent.repository,
+            )
+        else:
+            parent.entitlement_service.set_cloud_api(parent.cloud_api)
+        if self.ctx is not None:
+            self.ctx.entitlement_service = parent.entitlement_service
+        return parent.entitlement_service
+
+    def _refresh_sidebar_services(self):
+        parent = self._parent
+        sidebar = getattr(parent, "sidebar", None)
+        if sidebar is None:
+            return
+        try:
+            if hasattr(sidebar, "_entitlement_service"):
+                sidebar._entitlement_service = getattr(parent, "entitlement_service", None)
+            if hasattr(sidebar, "_space_service"):
+                sidebar._space_service = getattr(parent, "space_service", None)
+            if hasattr(sidebar, "refresh_spaces"):
+                sidebar.refresh_spaces()
+            if hasattr(sidebar, "_refresh_entitlement_ui"):
+                sidebar._refresh_entitlement_ui()
+        except Exception as e:
+            logger.debug(f"刷新侧边栏服务状态失败: {e}")
+
+    def _bind_account_scope_if_available(self):
+        parent = self._parent
+        repo = getattr(parent, "repository", None)
+        db = getattr(repo, "db", None)
+        if db is None or not (hasattr(db, "execute_read") and hasattr(db, "execute_with_retry")):
+            return
+        account = (
+            getattr(parent.cloud_api, "user_id", "")
+            or settings().cloud_user_email
+            or ""
+        )
+        if not account:
+            return
+        try:
+            from core.account_scope import bind_account_scope
+            bind_account_scope(
+                db,
+                account,
+                space_service=getattr(parent, "space_service", None),
+                file_repository=getattr(parent, "file_repository", None),
+                entitlement_service=getattr(parent, "entitlement_service", None),
+            )
+        except Exception as e:
+            logger.warning(f"绑定账号作用域失败: {e}")
+
     def bootstrap_files_stack_after_login(self, activate: bool = False):
         """未登录启动后首次登录成功:补建 entitlement + 文件仓 + 文件同步,
         并把"我的文件"的升级占位替换成真实的 FileListWidget。
@@ -183,13 +238,8 @@ class CloudLifecycleController(QObject):
         if not self._prepare_bootstrap(files=True, activate=activate):
             return
         try:
-            if parent.entitlement_service is None:
-                from core.entitlement_service import get_entitlement_service
-                parent.entitlement_service = get_entitlement_service(
-                    cloud_api=parent.cloud_api, repository=parent.repository,
-                )
-            else:
-                parent.entitlement_service.set_cloud_api(parent.cloud_api)
+            self._bind_account_scope_if_available()
+            self._ensure_entitlement_service()
             parent.entitlement_service.refresh_async()
 
             if parent.file_repository is None:
@@ -272,6 +322,8 @@ class CloudLifecycleController(QObject):
         if not self._prepare_bootstrap():
             return
         try:
+            self._bind_account_scope_if_available()
+            self._ensure_entitlement_service()
             if parent.cloud_sync_service is None:
                 from core.cloud_sync_service import CloudSyncService
 
@@ -306,6 +358,7 @@ class CloudLifecycleController(QObject):
                     service.start()
 
             QTimer.singleShot(0, start_if_current)
+            self._refresh_sidebar_services()
         except Exception as e:
             logger.warning(f"登录后补建云端同步失败: {e}", exc_info=True)
 
@@ -380,14 +433,37 @@ class CloudLifecycleController(QObject):
         
         # 清理 parent 与 AppContext 的其余凭证/文件服务缓存，防止旧实例残留
         entitlement = getattr(parent, "entitlement_service", None)
-        if entitlement is not None and hasattr(entitlement, "active_refresh_threads"):
-            entitlement.set_cloud_api(None)
-            self._retiring_entitlements.append(entitlement)
+        if entitlement is not None:
+            try:
+                entitlement.invalidate()
+            except Exception:
+                pass
+            if hasattr(entitlement, "active_refresh_threads"):
+                entitlement.set_cloud_api(None)
+                self._retiring_entitlements.append(entitlement)
+
+        # 清理旧账号的本地云端/团队/分享/游标与文件缓存
+        repo = getattr(parent, "repository", None)
+        db = getattr(repo, "db", None)
+        if db is not None and hasattr(db, "execute_read") and hasattr(db, "execute_with_retry"):
+            try:
+                from core.account_scope import clear_account_scoped_state
+                clear_account_scoped_state(
+                    db,
+                    space_service=getattr(parent, "space_service", None),
+                    file_repository=getattr(parent, "file_repository", None),
+                    entitlement_service=None,
+                    clear_scope_marker=True,
+                )
+            except Exception as e:
+                logger.warning(f"登出清理账号作用域数据失败: {e}", exc_info=True)
+
         parent.entitlement_service = None
         parent.file_repository = None
         if ctx is not None:
             ctx.cloud_api = None
             ctx.entitlement_service = None
             ctx.file_repository = None
+        self._refresh_sidebar_services()
         if self._retiring_services or self._retiring_entitlements:
             self._retire_timer.start()

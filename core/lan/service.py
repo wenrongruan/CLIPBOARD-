@@ -42,6 +42,8 @@ class LanService(QObject):
         self.screen_meta = {}
         self.screen_display_id = ""
         self.screen_quality = settings().lan_screen_quality
+        self._screen_stream_seq = 0
+        self._remote_leave_until = 0.0
         self.stopping = False
         self._closing_screen_window = False
         self._event.connect(self._handle, Qt.QueuedConnection)
@@ -244,7 +246,17 @@ class LanService(QObject):
             if self.control.window_active:
                 self.control.release_window()
 
+    def _safe_emit(self, signal, *args):
+        """后台线程调用的 Qt 信号发射包装，防止退出析构后抛 RuntimeError。"""
+        if self.stopping:
+            return
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            pass
+
     def _stop_screen_streamer(self, notify_reason=None):
+        self.retiring_screen = [w for w in self.retiring_screen if w.is_alive()]
         streamer = self.screen_streamer
         self.screen_streamer = None
         if streamer is not None:
@@ -266,6 +278,7 @@ class LanService(QObject):
             self.screen_state_changed.emit()
 
     def _stop_video_decoder(self):
+        self.retiring_screen = [w for w in self.retiring_screen if w.is_alive()]
         if self.worker is not None and hasattr(self.worker, "set_video_sink"):
             self.worker.set_video_sink(None)
         decoder = self.video_decoder
@@ -1012,6 +1025,13 @@ class LanService(QObject):
                     or (kind in ("enter", "win_enter") and not self.control.native.available())):
                 self._end("offline")
                 return
+            # 接收端未开启屏幕共享时拒绝接受窗口级输入注入（win_enter / win_*）
+            if not settings().lan_controller and (kind == "win_enter" or kind.startswith("win_")):
+                if kind != "win_leave" and self.screen_streamer is None:
+                    return
+            if kind == "win_leave" and settings().lan_controller:
+                # 接收端本地用户主动夺权后设置短暂冷却，防止 16ms 鼠标抖动立刻抢回控制权
+                self._remote_leave_until = time.monotonic() + 1.5
             if kind in ("leave", "win_leave"):
                 self.pending_keys.clear()
             elif msg in (["key", 86, True], ["win_key", 86, True]) and self.control.paste_guard is not None:
@@ -1039,16 +1059,26 @@ class LanService(QObject):
         from .video import ScreenStreamWorker
 
         worker = self.worker
+        initial_seq = self._screen_stream_seq
+        streamer = None
+
+        def _send_if_current(sid, flags, pts, data):
+            if self.screen_streamer is streamer and worker is not None:
+                worker.send_video(sid, flags, pts, data)
+
+        def _on_meta_cb(sid, d, ew, eh, fps, c):
+            self._screen_stream_seq = sid
+            self._safe_emit(self._screen_event, streamer, "meta", (sid, d, ew, eh, fps, c))
+
         streamer = ScreenStreamWorker(
             display_id=display_id,
             quality=quality,
-            send_packet=lambda sid, flags, pts, data: worker.send_video(sid, flags, pts, data) if worker else None,
+            send_packet=_send_if_current,
             backlog=lambda: worker.video_backlog() if worker else 0,
-            on_displays=lambda ds: self._screen_event.emit(streamer, "displays", ds),
-            on_meta=lambda sid, d, ew, eh, fps, c: self._screen_event.emit(
-                streamer, "meta", (sid, d, ew, eh, fps, c)
-            ),
-            on_state=lambda st, r: self._screen_event.emit(streamer, "state", (st, r)),
+            on_displays=lambda ds: self._safe_emit(self._screen_event, streamer, "displays", ds),
+            on_meta=_on_meta_cb,
+            on_state=lambda st, r: self._safe_emit(self._screen_event, streamer, "state", (st, r)),
+            initial_stream_id=initial_seq,
         )
         self.screen_streamer = streamer
         self.screen_stream_state = "streaming"

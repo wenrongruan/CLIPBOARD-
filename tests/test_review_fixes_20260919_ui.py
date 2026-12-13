@@ -21,11 +21,20 @@ def _archive(files):
 
 
 def _run_install(monkeypatch, root, content):
+    from contextlib import contextmanager
+
     class Response:
         status_code = 200
+        headers = {}
 
-    Response.content = content
-    monkeypatch.setattr("httpx.get", lambda *args, **kwargs: Response())
+        def iter_bytes(self, chunk_size=65536):
+            yield content
+
+    @contextmanager
+    def _fake_stream(*args, **kwargs):
+        yield Response()
+
+    monkeypatch.setattr("httpx.stream", _fake_stream)
     worker = _PluginInstallThread("https://example.invalid", "new_plugin", "/download", str(root))
     errors = []
     installed = []
@@ -154,7 +163,7 @@ def test_download_failure_keeps_existing_plugins(monkeypatch, tmp_path):
     def fail_download(*_args, **_kwargs):
         raise RuntimeError("network down")
 
-    monkeypatch.setattr("httpx.get", fail_download)
+    monkeypatch.setattr("httpx.stream", fail_download)
     worker = _PluginInstallThread("https://example.invalid", "new_plugin", "/download", str(root))
     errors = []
     worker.error.connect(lambda *args: errors.append(args))

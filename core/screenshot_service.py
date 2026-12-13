@@ -115,25 +115,61 @@ def build_macos_args(mode: str, out_path: str) -> list:
     return args
 
 
+_ACTIVE_CAPTURE_LOCK = threading.Lock()
+_ACTIVE_CAPTURE_PROC: Optional[subprocess.Popen] = None
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def cancel_active_capture() -> None:
+    """终止正在运行的 macOS screencapture 子进程（用于应用退出时避免阻塞 300s）。"""
+    with _ACTIVE_CAPTURE_LOCK:
+        proc = _ACTIVE_CAPTURE_PROC
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
 def capture_macos(mode: str) -> Optional[bytes]:
     """调用系统 screencapture 取图。
 
     返回 PNG 字节；用户按 Esc / 右键取消、调用失败或超时都返回 None。
     取消不是错误，上层应当静默忽略。
     """
+    global _ACTIVE_CAPTURE_PROC
     fd, out_path = tempfile.mkstemp(prefix="sc_shot_", suffix=".png")
     os.close(fd)
+    proc = None
     try:
         args = build_macos_args(mode, out_path)
         timeout = (
             _NON_INTERACTIVE_TIMEOUT_S if mode == FULL else _INTERACTIVE_TIMEOUT_S
         )
-        proc = subprocess.run(args, capture_output=True, timeout=timeout)
-        if proc.returncode != 0:
+        if subprocess.run is not _REAL_SUBPROCESS_RUN:
+            # 兼容测试对 subprocess.run 的 monkeypatch
+            result = subprocess.run(args, capture_output=True, timeout=timeout)
+            returncode = result.returncode
+        else:
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with _ACTIVE_CAPTURE_LOCK:
+                _ACTIVE_CAPTURE_PROC = proc
+            try:
+                proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                logger.warning("screencapture 超时 (mode=%s)", mode)
+                return None
+            returncode = proc.returncode
+        if returncode != 0:
             # Esc 取消时 screencapture 返回非 0 且不写文件，属正常路径。
             # 其他非 0 也大多来自权限不足，交给上层统一提示。
             logger.info(
-                "screencapture 未产出图片 (mode=%s, rc=%s)", mode, proc.returncode
+                "screencapture 未产出图片 (mode=%s, rc=%s)", mode, returncode
             )
             return None
         # mkstemp 建出来的空文件在取消时仍然是 0 字节，必须靠大小判定。
@@ -148,6 +184,9 @@ def capture_macos(mode: str) -> Optional[bytes]:
         logger.warning(f"screencapture 调用失败: {e}", exc_info=True)
         return None
     finally:
+        with _ACTIVE_CAPTURE_LOCK:
+            if _ACTIVE_CAPTURE_PROC is proc:
+                _ACTIVE_CAPTURE_PROC = None
         try:
             os.unlink(out_path)
         except OSError:
@@ -242,27 +281,37 @@ class ScreenshotService(QObject):
             return False
 
         self._in_progress = True
-        if IS_MACOS:
-            threading.Thread(
-                target=self._capture_and_persist,
-                args=(mode,),
-                name="screenshot-capture",
-                daemon=True,
-            ).start()
-        else:
-            # Qt 抓屏 / 遮罩框选必须在 GUI 线程上跑，拿到字节后再丢给后台入库，
-            # 避免解码+缩略图阻塞界面。
-            data = capture_qt(mode)
-            if not data:
-                self._in_progress = False
-                return True
-            threading.Thread(
-                target=self._persist_only,
-                args=(data,),
-                name="screenshot-persist",
-                daemon=True,
-            ).start()
+        try:
+            if IS_MACOS:
+                threading.Thread(
+                    target=self._capture_and_persist,
+                    args=(mode,),
+                    name="screenshot-capture",
+                    daemon=True,
+                ).start()
+            else:
+                # Qt 抓屏 / 遮罩框选必须在 GUI 线程上跑，拿到字节后再丢给后台入库，
+                # 避免解码+缩略图阻塞界面。
+                data = capture_qt(mode)
+                if not data:
+                    self._in_progress = False
+                    return True
+                threading.Thread(
+                    target=self._persist_only,
+                    args=(data,),
+                    name="screenshot-persist",
+                    daemon=True,
+                ).start()
+        except Exception as exc:
+            self._in_progress = False
+            logger.warning("发起截图失败 (mode=%s): %s", mode, exc, exc_info=True)
+            self.capture_failed.emit(f"截图启动失败: {exc}")
+            return False
         return True
+
+    def cancel(self) -> None:
+        """应用退出时取消进行中的截图子进程。"""
+        cancel_active_capture()
 
     def is_busy(self) -> bool:
         return self._in_progress

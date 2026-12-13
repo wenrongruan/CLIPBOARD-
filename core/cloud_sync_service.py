@@ -188,13 +188,14 @@ class _SyncWorker(QObject):
                         item.id = existing.id
                         new_items.append(item)
                     remote_starred = bool(item.is_starred)
+                    merged_starred = bool(existing.is_starred) or remote_starred
                     needs_cloud_id = bool(server_id and existing.cloud_id != server_id)
-                    needs_star_merge = bool(existing.is_starred != remote_starred)
+                    needs_star_merge = bool(existing.is_starred != merged_starred)
                     if needs_cloud_id or needs_star_merge:
                         self.repository.update_cloud_sync_metadata(
                             existing.id,
                             cloud_id=server_id if needs_cloud_id else None,
-                            is_starred=remote_starred if needs_star_merge else None,
+                            is_starred=merged_starred if needs_star_merge else None,
                         )
                     local_item_id = existing.id
 
@@ -299,18 +300,47 @@ class _SyncWorker(QObject):
                     if h and sid and response_space == space_key:
                         hash_to_server_id[h] = sid
 
-            cloud_id_pairs = [
+            image_hashes = {item.content_hash for item in image_items}
+            text_cloud_id_pairs = [
                 (item.id, hash_to_server_id[item.content_hash])
                 for item in batch
-                if item.id and item.content_hash in hash_to_server_id
+                if item.id
+                and item.content_hash in hash_to_server_id
+                and item.content_hash not in image_hashes
             ]
+            # 先回填文本条目 cloud_id，避免后续单张图片上传失败导致已成功的文本条目整批重传
+            if text_cloud_id_pairs:
+                self.repository.set_cloud_ids_bulk(text_cloud_id_pairs)
 
+            confirmed_image_pairs = []
+            failed_image_items = []
+            last_img_error = None
             for item in image_items:
                 server_id = hash_to_server_id.get(item.content_hash)
-                if server_id:
+                if not server_id:
+                    continue
+                try:
                     self._upload_image_for_item(item, server_id)
+                    if item.id:
+                        confirmed_image_pairs.append((item.id, server_id))
+                except Exception as img_exc:
+                    last_img_error = img_exc
+                    failed_image_items.append(item)
 
-            self.repository.set_cloud_ids_bulk(cloud_id_pairs)
+            if confirmed_image_pairs:
+                self.repository.set_cloud_ids_bulk(confirmed_image_pairs)
+
+            if failed_image_items:
+                status_code = getattr(last_img_error, "status_code", 0)
+                self.push_error.emit(
+                    space_key,
+                    str(last_img_error or "图片上传失败"),
+                    status_code,
+                    failed_image_items,
+                )
+                return
+
+            cloud_id_pairs = text_cloud_id_pairs + confirmed_image_pairs
 
             # Why 不能用 len(server_items) 或 len(batch)：没拿到 id 的条目本地 cloud_id
             # 仍是 NULL，下一轮扫描会把同一批再捞回来；把它算作"上传成功"就是谎报。
@@ -341,16 +371,15 @@ class _SyncWorker(QObject):
     @Slot()
     def do_list_spaces(self):
         """拉取参与的 space 列表（在工作线程中执行）。
-        失败静默：外层会 fallback 到只同步个人空间。"""
+        失败时不发射空列表，保留离线持久化已知空间列表。"""
         try:
             spaces = self.cloud_api.list_spaces()
-            self.spaces_pulled.emit(spaces if isinstance(spaces, list) else [])
+            if isinstance(spaces, list):
+                self.spaces_pulled.emit(spaces)
         except CloudAPIError as e:
-            logger.info(f"list_spaces 失败（降级为仅同步个人空间）: {e}")
-            self.spaces_pulled.emit([])
+            logger.info(f"list_spaces 失败（保留本地已知空间列表）: {e}")
         except Exception as e:
-            logger.warning(f"list_spaces 异常: {e}")
-            self.spaces_pulled.emit([])
+            logger.warning(f"list_spaces 异常（保留本地已知空间列表）: {e}")
 
     @Slot()
     def _do_register_device(self):
@@ -386,29 +415,57 @@ class _SyncWorker(QObject):
 
     # 仅无效元数据采用次数上限；图片下载失败使用独立的持久退避队列。
     _MAX_IMAGE_RETRY = 5
+    _MAX_IMAGE_RETRY_QUEUE = 500
+    _MAX_IMAGE_RETRY_ATTEMPTS = 12
 
     def _ensure_image_retries_loaded(self):
         if self._image_retries_loaded:
             return
         raw = self.repository.get_meta_strict(self._META_IMAGE_RETRIES_KEY, "[]")
-        entries = json.loads(raw or "[]")
+        try:
+            entries = json.loads(raw or "[]")
+        except (TypeError, ValueError) as exc:
+            logger.warning(f"云端图片重试队列 JSON 损坏，已重置: {exc}")
+            entries = []
         if not isinstance(entries, list):
-            raise ValueError("无效的云端图片重试队列")
+            logger.warning("云端图片重试队列格式异常，已重置")
+            entries = []
         now = time.time()
+        dirty = False
         for entry in entries:
             if not isinstance(entry, dict):
-                raise ValueError("无效的云端图片重试记录")
+                dirty = True
+                continue
             data = entry.get("item") or {}
-            server_id = int(data.get("id") or 0)
+            try:
+                server_id = int(data.get("id") or 0)
+            except (TypeError, ValueError):
+                dirty = True
+                continue
             space_key = entry.get("space_id") or None
             if not server_id or not data.get("content_hash") or data.get("content_type") != "image":
-                raise ValueError("云端图片重试记录缺少标识")
-            entry["attempts"] = max(0, int(entry.get("attempts") or 0))
+                dirty = True
+                continue
+            attempts = max(0, int(entry.get("attempts") or 0))
+            if attempts >= self._MAX_IMAGE_RETRY_ATTEMPTS:
+                dirty = True
+                continue
+            entry["attempts"] = attempts
             entry["next_attempt_at"] = min(
                 float(entry.get("next_attempt_at") or now), now + self._IMAGE_RETRY_MAX_SEC,
             )
             self._image_retries[(space_key, server_id)] = entry
+        if len(self._image_retries) > self._MAX_IMAGE_RETRY_QUEUE:
+            # 保留最新条目，防止无界膨胀
+            trimmed = list(self._image_retries.items())[-self._MAX_IMAGE_RETRY_QUEUE:]
+            self._image_retries = dict(trimmed)
+            dirty = True
         self._image_retries_loaded = True
+        if dirty:
+            try:
+                self._save_image_retries()
+            except Exception:
+                pass
 
     def _defer_image(self, space_key, data: dict, *, attempted: bool, local_id=None):
         # 签名链接会过期，重试时重新取链接；持久队列只保存必要元数据。
@@ -682,16 +739,16 @@ class _SyncWorker(QObject):
         """上传图片到云端（仅对 ImageClipboardItem 调用，调用方已做类型过滤）"""
         if not item.image_data:
             return
+        from core.cloud_api import CloudAPIError
         try:
             from utils.image_utils import compress_for_cloud
             compressed = compress_for_cloud(item.image_data)
         except Exception as e:
-            logger.warning(f"图片压缩失败，放弃上传该图片数据 (id={item.id}): {e}")
-            return
-        
+            logger.warning(f"图片压缩失败 (id={item.id}): {e}")
+            raise CloudAPIError(f"图片压缩失败 (id={item.id}): {e}", 0) from e
+
         # 检查返回值，如果失败则抛出 CloudAPIError 供外层 do_push 捕获，触发重试
         if not self.cloud_api.upload_image(server_id, compressed):
-            from core.cloud_api import CloudAPIError
             raise CloudAPIError(f"图片上传被服务端拒绝或网络错误 (server_id={server_id})", 0)
 
     @Slot()
@@ -734,6 +791,13 @@ class _SyncWorker(QObject):
                     src_title = getattr(item, "source_title", "") or ""
                     if src_title:
                         item_dict["source_title"] = src_title
+                    if item.id and getattr(self.repository, "tag_service", None) is not None:
+                        try:
+                            tag_names = self.repository.tag_service.list_names_for_item(item.id)
+                        except Exception:
+                            tag_names = []
+                        if tag_names:
+                            item_dict["tags"] = tag_names
                     upload_items.append(item_dict)
                     if isinstance(item, ImageClipboardItem) and item.image_data:
                         image_items.append(item)
@@ -747,18 +811,33 @@ class _SyncWorker(QObject):
                     if h and sid and response_space == space_key:
                         hash_to_server_id[h] = sid
 
-                cloud_id_pairs = [
+                image_hashes = {item.content_hash for item in image_items}
+                text_pairs = [
                     (item.id, hash_to_server_id[item.content_hash])
                     for item in group
-                    if item.id and item.content_hash in hash_to_server_id
+                    if item.id
+                    and item.content_hash in hash_to_server_id
+                    and item.content_hash not in image_hashes
                 ]
-                self.repository.set_cloud_ids_bulk(cloud_id_pairs)
-                confirmed_count += len(cloud_id_pairs)
+                if text_pairs:
+                    self.repository.set_cloud_ids_bulk(text_pairs)
+                    confirmed_count += len(text_pairs)
 
+                # 图片条目必须先上传图片成功再回填 cloud_id，避免失败后永久漏传图片
+                img_pairs = []
                 for item in image_items:
                     server_id = hash_to_server_id.get(item.content_hash)
-                    if server_id:
+                    if not server_id:
+                        continue
+                    try:
                         self._upload_image_for_item(item, server_id)
+                        if item.id:
+                            img_pairs.append((item.id, server_id))
+                    except Exception as img_err:
+                        logger.warning(f"收藏图片上传失败（留待下次重试）id={item.id}: {img_err}")
+                if img_pairs:
+                    self.repository.set_cloud_ids_bulk(img_pairs)
+                    confirmed_count += len(img_pairs)
 
             logger.info("收藏同步：已确认 %s/%s 条收藏条目", confirmed_count, len(unsynced))
         except CloudAPIError as e:
@@ -911,22 +990,6 @@ class CloudSyncService(QObject):
         self._cursor_persist_counter = 0
         self._last_cursor_persist_ts = time.monotonic()
         self._last_db_scan_ts = 0.0  # DB 扫描未同步条目的上次时间
-
-        # v3.4：把 CloudAPIClient 注入 ShareService（如果该模块存在）
-        # Why: ShareService 用 cloud_api_factory 做依赖注入，这里是 CloudSyncService
-        # 首次拿到 cloud_api 的中心点，避免在 main.py 加专门连线。导入失败则静默跳过。
-        try:
-            from core import share_service as _share_service  # type: ignore
-            factory_setter = getattr(_share_service, "set_cloud_api_factory", None)
-            if callable(factory_setter):
-                factory_setter(lambda: self.cloud_api)
-            else:
-                # 直接把 cloud_api 赋给模块级属性作兜底
-                setattr(_share_service, "cloud_api_factory", lambda: self.cloud_api)
-        except ImportError:
-            pass  # share_service 未实现，跳过
-        except Exception as e:
-            logger.debug(f"ShareService 注入失败（忽略）: {e}")
 
     def _load_cursor_from_meta(self, fallback: int) -> int:
         """从 app_meta 读游标；读不到时用传入的 settings.json 值兜底（向后兼容）。
@@ -1379,10 +1442,15 @@ class CloudSyncService(QObject):
             ent = svc.current()
         except Exception:
             return True
-        # 约定：ultimate / super 及其他付费档位视为 team，free / basic 不能编辑 team space。
-        # plan 名取自 entitlement_service.Plan 枚举；其 .value 为小写字符串。
+        # 约定：team / super / ultimate 档位且订阅处于 active（且未超过离线宽限）才允许编辑 team space。
         plan_value = getattr(getattr(ent, "plan", None), "value", "") or ""
-        return plan_value in ("super", "ultimate")
+        status_value = (getattr(ent, "status", "active") or "").lower()
+        if status_value != "active":
+            return False
+        grace_until = int(getattr(ent, "offline_grace_until", 0) or 0)
+        if grace_until > 0 and time.time() > grace_until:
+            return False
+        return plan_value in ("team", "super", "ultimate")
 
     def _load_unsynced_from_db(self):
         """从数据库扫描未同步的条目加入上传队列（有冷却间隔避免频繁查询）"""
@@ -1391,9 +1459,23 @@ class CloudSyncService(QObject):
             return
         self._last_db_scan_ts = now
         try:
-            unsynced = self.repository.get_unsynced_items(limit=self._UPLOAD_BATCH_SIZE)
+            upload_floor_id = 0
+            try:
+                raw_floor = self.repository.get_meta("cloud_sync_upload_floor_id", None)
+                if raw_floor is not None and str(raw_floor).strip():
+                    upload_floor_id = int(raw_floor)
+            except Exception:
+                upload_floor_id = 0
+            can_push_team = self._can_edit_team_space()
+            unsynced = self.repository.get_unsynced_items(limit=self._UPLOAD_BATCH_SIZE * 2)
             loaded = 0
             for item in unsynced:
+                if loaded >= self._UPLOAD_BATCH_SIZE:
+                    break
+                if upload_floor_id > 0 and (getattr(item, "id", None) or 0) <= upload_floor_id:
+                    continue
+                if getattr(item, "space_id", None) and not can_push_team:
+                    continue
                 # 已放弃重试的条目不再入队，否则会每轮重传（见 _on_push_unconfirmed）。
                 # 键带 space 维度，与放弃登记保持一致。
                 give_up_key = (getattr(item, "space_id", None) or "", getattr(item, "content_hash", None))
@@ -1455,8 +1537,15 @@ class CloudSyncService(QObject):
         self._pushing_spaces.discard(space_key)
         self._pushing = bool(self._pushing_spaces)
         logger.error(f"云端推送失败 (space={space_key}): {message}")
-        # 配额不足（403）时不重试
-        if status_code != 403:
+        if status_code == 401:
+            self._transition(CloudSyncState.AUTH_FAILED)
+            self._pull_timer.stop()
+            self._push_timer.stop()
+            self._image_retry_timer.stop()
+            self.sync_error.emit("云端认证已失效，请重新登录")
+            return
+        # 客户端终态错误（400/403/413/422）不重放，避免死循环高频轰炸服务端
+        if status_code not in (400, 403, 413, 422):
             # 失败批次进入独立 retry_queue，不挤占新数据队列
             retry_max = self._retry_queue.maxlen
             for item in failed_batch:

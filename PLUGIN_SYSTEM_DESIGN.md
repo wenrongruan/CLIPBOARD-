@@ -1,6 +1,6 @@
 # SharedClipboard 插件系统设计
 
-本文档以当前代码为准，描述 `core/plugin_api.py`、`core/plugin_manager.py`、`ui/plugin_config_dialog.py` 和设置页插件管理功能的真实行为。
+本文档以当前代码为准，描述 `core/plugin_api.py`、`core/plugin_manager.py`、`core/extension_points.py`、`ui/controllers/plugin_action_controller.py`、`ui/plugin_config_dialog.py` 和 `ui/settings/plugins_tab.py` 的真实行为。
 
 ## 1. 当前能力
 
@@ -21,9 +21,14 @@
 ### 搜索目录
 
 `PluginManager._get_plugin_dirs()` 会按下面顺序搜索：
-1. 内置插件目录：仓库根目录的 `plugins/`
-2. 用户插件目录：`<config_dir>/plugins/`
-3. 冻结包模式下，可执行文件同级的 `plugins/`
+1. 内置插件目录：仓库根目录（或冻结包 `_MEIPASS`）的 `plugins/`
+2. 用户插件目录：`<config_dir>/plugins/`（仅非 App Store 构建）
+3. 冻结包模式下，可执行文件同级的 `plugins/`（仅非 App Store 构建）
+
+安全约束：
+- **Mac App Store 构建（`IS_APPSTORE_BUILD`）**只信任内置插件目录，禁止加载外部/用户插件、禁止通过插件商店下载安装或卸载插件。
+- 加载目录时会拒绝符号链接，并在 POSIX 上校验父目录及插件目录的所有者与权限（拒绝组/其他用户可写目录）。
+- 校验 `manifest.id` 格式以及 `plugin.get_id() == manifest.id`，防止插件伪造 ID。
 
 `config_dir` 由 `config.get_config_dir()` 提供，通常位于系统配置目录下的 `SharedClipboard/`。
 
@@ -65,7 +70,7 @@ plugins/
   "author": "SharedClipboard",
   "entry_point": "plugin.py",
   "min_app_version": "1.1.0",
-  "permissions": ["network", "clipboard_write"],
+  "permissions": ["network", "clipboard.write"],
   "timeout": 10,
   "config_schema": {},
   "dependencies": {
@@ -84,7 +89,7 @@ plugins/
 - `entry_point`：入口 Python 文件，相对插件目录。
 - `min_app_version`：最低兼容应用版本。
 - `permissions`：插件请求的权限列表。
-- `timeout`：单次执行超时时间，单位秒，默认 `30`。
+- `timeout`：单次执行超时时间，单位秒，默认 `30`（运行时裁剪至 `1..300`）。
 - `config_schema`：配置 UI 定义。
 - `dependencies.pip`：需要额外安装的依赖。
 
@@ -178,11 +183,13 @@ class PluginResult:
 
 ### 5.3 结果处理
 
-主窗口在 `ui/main_window.py` 中消费插件结果：
-- `COPY`：构造新的 `TextClipboardItem` 或 `ImageClipboardItem`，复制到系统剪贴板。
-- `SAVE`：生成新条目并写入仓库。
-- `REPLACE`：调用 `ClipboardRepository.update_item_content()` 更新原条目。
+主窗口通过 `ui/controllers/plugin_action_controller.py`（`PluginActionController`）消费插件结果：
+- `COPY`：校验插件声明了 `clipboard.write`（或历史别名 `clipboard_write`）权限后，构造新的 `TextClipboardItem` 或 `ImageClipboardItem` 并复制到系统剪贴板。
+- `SAVE`：校验 `clipboard.write` 权限后，生成新条目并写入仓库。
+- `REPLACE`：校验 `clipboard.write` 权限后，调用 `ClipboardRepository.update_item_content()` 更新原条目。
 - `NONE`：只展示插件已执行完成，不修改剪贴板或历史列表。
+
+此外，`core/extension_points.py` 中的 `ExtensionPointRegistry` 提供了剪贴板过滤器、搜索高亮等扩展点注册机制。
 
 仓库层的 `update_item_content()` 已经会在跨类型替换时清理另一侧 payload，避免旧的 `text_content`、`image_data` 或 `image_thumbnail` 残留。
 
@@ -206,29 +213,29 @@ class PluginResult:
 
 ### 6.2 设置页插件管理
 
-设置页的「插件」标签提供：
+设置页的「插件」标签（`ui/settings/plugins_tab.py`）提供：
 - 查看已安装插件。
-- 启用或禁用插件。
+- 启用或禁用插件（自动重载插件注册状态）。
 - 打开用户插件目录。
 - 重载插件。
 - 查看插件日志目录。
 - 打开插件开发文档链接。
-- 从云端插件商店安装插件。
+- 从云端插件商店安装插件（App Store 构建隐藏并禁用商店安装/卸载入口）。
 
 插件商店使用 `settings().cloud_api_url` 作为基地址，请求：
 - `GET /api/plugins/store`
 - `GET /api/plugins/download/<plugin_id>`
 
-安装后的插件会落到用户插件目录中，然后由 `PluginManager.reload_plugins()` 重新扫描。
+下载安装包时会强制校验 HTTPS、与 `cloud_api_url` 同源或同父域、禁用重定向、限制下载体积（20 MiB）与解压条目/体积上限（防 ZIP 炸弹与符号链接逃逸），并在服务端提供 `sha256` 时校验摘要。安装后的插件会落到用户插件目录中，然后由 `PluginManager.reload_plugins()` 重新扫描。
 
 ## 7. 权限模型
 
-当前权限模型只作用于注入给插件的云端客户端：
-- `core/cloud_api.py` 中用 `@requires_plugin_permission("network")` 和 `@requires_plugin_permission("credits")` 标记可调用方法。
-- `PluginManager._PluginCloudClientProxy` 会在访问这些方法时检查插件 `manifest.permissions`。
-- 未声明对应权限的插件会收到 `PermissionError`。
+当前权限模型覆盖云端客户端代理和剪贴板写入两层：
+- `core/cloud/`（`auth_client.py` / `sync_client.py` / `spaces_client.py`）和 `core/cloud_api.py` 仅在允许插件调用的只读或受控方法上标记 `@requires_plugin_permission("network")` 或 `@requires_plugin_permission("credits")`，认证、删除、空间变更、邀请和分享链接管理等敏感方法不允许插件调用。
+- `PluginManager._make_plugin_cloud_client_proxy()` 通过独立闭包包装已授权方法（避免经 `__self__` 反射逃逸到原始客户端），未声明对应权限或未标记许可的方法会抛出 `PermissionError`。
+- `PluginActionController` 在消费 `COPY` / `SAVE` / `REPLACE` 结果前校验插件是否声明了 `clipboard.write`（兼容 `clipboard_write`）权限。
 
-这意味着权限检查是“按方法级别”生效的，而不是对整个插件模块做沙箱隔离。
+权限检查作用于宿主注入接口与结果消费点，并非操作系统级进程沙箱。
 
 ## 8. 内置插件现状
 
@@ -246,9 +253,9 @@ class PluginResult:
 
 ### 8.2 `ai_image_gen`
 
-这个插件只负责启动外部 `chat_image_gen` 工具，不直接生成图片。它会：
-- 从环境变量 `CHAT_IMAGE_GEN_DIR`、插件配置或约定路径中定位外部工具。
-- 在临时文件中传递文本或图片输入。
+这个插件只负责启动外部 `chat_image_gen` 工具，不直接生成图片（Mac App Store 构建不打包且运行时拒绝执行）。它会：
+- 仅从环境变量 `CHAT_IMAGE_GEN_DIR` 或插件配置文件（`<config_dir>/plugins/ai_image_gen/config.json`，兼容历史 `ai_image_gen.json`）定位外部工具。
+- 在私有临时文件（`0600`）中传递文本或图片输入，并通过后台定时器及 `atexit` 清理临时文件、回收子进程。
 - 使用 `action=NONE` 返回，避免把结果误写回剪贴板。
 
 ## 9. 开发与测试
@@ -297,9 +304,10 @@ class DemoPlugin(PluginBase):
 
 - `core/plugin_api.py`
 - `core/plugin_manager.py`
-- `core/cloud_api.py`
+- `core/extension_points.py`
+- `core/cloud_api.py`、`core/cloud/http.py`
+- `ui/controllers/plugin_action_controller.py`
 - `ui/plugin_config_dialog.py`
-- `ui/settings_dialog.py`
-- `ui/main_window.py`
+- `ui/settings/plugins_tab.py`
 - `plugins/smart_text/`
 - `plugins/ai_image_gen/`

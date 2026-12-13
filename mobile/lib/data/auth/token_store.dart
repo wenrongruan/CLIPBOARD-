@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 /// access / refresh 令牌对。
@@ -46,17 +49,20 @@ class MemoryTokenStore implements TokenStore {
 
 /// 系统安全存储实现：iOS Keychain / Android Keystore 加密存储，不落明文。
 ///
-/// iOS 使用 `first_unlock`：设备首次解锁后即可读取，这样分享扩展等后台入口
-/// 在锁屏后也能上传；比 `unlocked` 略宽，但令牌仍受 Keychain 加密保护。
+/// 使用单 key 原子 JSON 读写避免跨进程读写撕裂（兼容旧双 key 自动迁移）；
+/// iOS 使用 `first_unlock_this_device` 防止令牌随备份迁移到新设备引发双机互踢；
+/// Android 启用 `resetOnError: true` 防止 Keystore 损坏导致启动卡死。
 class SecureTokenStore implements TokenStore {
   SecureTokenStore({FlutterSecureStorage? storage})
       : _storage = storage ??
             const FlutterSecureStorage(
+              aOptions: AndroidOptions(resetOnError: true),
               iOptions: IOSOptions(
-                accessibility: KeychainAccessibility.first_unlock,
+                accessibility: KeychainAccessibility.first_unlock_this_device,
               ),
             );
 
+  static const _pairKey = 'cloud_token_pair_v2';
   static const _accessKey = 'cloud_access_token';
   static const _refreshKey = 'cloud_refresh_token';
 
@@ -64,21 +70,52 @@ class SecureTokenStore implements TokenStore {
 
   @override
   Future<TokenPair?> read() async {
-    final access = await _storage.read(key: _accessKey);
-    final refresh = await _storage.read(key: _refreshKey);
-    if (access == null || access.isEmpty) return null;
-    return TokenPair(accessToken: access, refreshToken: refresh ?? '');
+    try {
+      final raw = await _storage.read(key: _pairKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          final access = decoded['access'];
+          final refresh = decoded['refresh'];
+          if (access is String && access.isNotEmpty) {
+            return TokenPair(
+              accessToken: access,
+              refreshToken: refresh is String ? refresh : '',
+            );
+          }
+        }
+      }
+      // 兼容旧版双键存储并迁移
+      final access = await _storage.read(key: _accessKey);
+      final refresh = await _storage.read(key: _refreshKey);
+      if (access == null || access.isEmpty) return null;
+      return TokenPair(accessToken: access, refreshToken: refresh ?? '');
+    } on PlatformException {
+      return null;
+    } on FormatException {
+      return null;
+    }
   }
 
   @override
   Future<void> write(TokenPair tokens) async {
-    await _storage.write(key: _accessKey, value: tokens.accessToken);
-    await _storage.write(key: _refreshKey, value: tokens.refreshToken);
+    final encoded = jsonEncode({
+      'access': tokens.accessToken,
+      'refresh': tokens.refreshToken,
+    });
+    await _storage.write(key: _pairKey, value: encoded);
+    await _storage.delete(key: _accessKey);
+    await _storage.delete(key: _refreshKey);
   }
 
   @override
   Future<void> clear() async {
-    await _storage.delete(key: _accessKey);
-    await _storage.delete(key: _refreshKey);
+    try {
+      await _storage.delete(key: _pairKey);
+      await _storage.delete(key: _accessKey);
+      await _storage.delete(key: _refreshKey);
+    } on PlatformException {
+      // Keystore 重置期间允许静默降级
+    }
   }
 }

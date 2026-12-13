@@ -19,6 +19,7 @@ class DevicesScreen extends StatefulWidget {
 
 class _DevicesScreenState extends State<DevicesScreen> {
   List<CloudDevice> _devices = const [];
+  final Set<String> _removingIds = {};
   bool _loading = true;
   String? _error;
 
@@ -27,25 +28,41 @@ class _DevicesScreenState extends State<DevicesScreen> {
   @override
   void initState() {
     super.initState();
-    _load();
+    _load(initial: true);
   }
 
-  Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _load({bool initial = false}) async {
+    if (initial || _devices.isEmpty) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     try {
       final devices = await widget.auth.listDevices();
-      if (mounted) setState(() => _devices = devices);
+      if (mounted) {
+        setState(() {
+          _devices = devices;
+          _error = null;
+        });
+      }
     } on CloudApiError catch (e) {
-      if (mounted) setState(() => _error = describeApiError(e));
+      if (mounted) {
+        if (_devices.isEmpty) {
+          setState(() => _error = describeApiError(e));
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(describeApiError(e))),
+          );
+        }
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _remove(CloudDevice device) async {
+    if (_removingIds.contains(device.deviceId)) return;
     final isCurrent = device.deviceId == _currentId;
     final ok = await showDialog<bool>(
       context: context,
@@ -62,30 +79,35 @@ class _DevicesScreenState extends State<DevicesScreen> {
     );
     if (ok != true || !mounted) return;
 
+    setState(() => _removingIds.add(device.deviceId));
     try {
-      await widget.auth.removeDevice(device.deviceId);
-    } on CloudApiError catch (e) {
-      // 404 = 已经被别处移除，目标已达成。
-      if (e.statusCode != 404) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(describeApiError(e))));
+      try {
+        await widget.auth.removeDevice(device.deviceId);
+      } on CloudApiError catch (e) {
+        // 404 = 已经被别处移除，目标已达成。
+        if (e.statusCode != 404) {
+          if (mounted) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text(describeApiError(e))));
+          }
+          return;
         }
+      }
+      if (!mounted) return;
+
+      if (isCurrent) {
+        // 服务端已撤销本机的 refresh token，直接清本地会话并交由根监听弹出路由回登录页。
+        await widget.session.clearLocalSession();
         return;
       }
+      // 腾出了名额：如果本机之前因为超限没注册上，自动补注册。
+      if (widget.session.deviceStatus != DeviceStatus.registered) {
+        await widget.session.registerDevice();
+      }
+      await _load();
+    } finally {
+      if (mounted) setState(() => _removingIds.remove(device.deviceId));
     }
-    if (!mounted) return;
-
-    if (isCurrent) {
-      // 服务端已撤销本机的 refresh token，本地同步登出。
-      Navigator.of(context).pop();
-      await widget.session.logout();
-      return;
-    }
-    // 腾出了名额：如果本机之前因为超限没注册上，自动补注册。
-    if (widget.session.deviceStatus != DeviceStatus.registered) {
-      await widget.session.registerDevice();
-    }
-    await _load();
   }
 
   @override
@@ -102,31 +124,43 @@ class _DevicesScreenState extends State<DevicesScreen> {
                     children: [
                       Text(_error!),
                       const SizedBox(height: 12),
-                      FilledButton(onPressed: _load, child: const Text('重试')),
+                      FilledButton(onPressed: () => _load(initial: true), child: const Text('重试')),
                     ],
                   ),
                 )
               : RefreshIndicator(
                   onRefresh: _load,
-                  child: ListView.separated(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    itemCount: _devices.length,
-                    separatorBuilder: (_, _) => const Divider(height: 1),
-                    itemBuilder: (context, index) {
-                      final d = _devices[index];
-                      final isCurrent = d.deviceId == _currentId;
-                      return ListTile(
-                        leading: Icon(_iconFor(d.platform)),
-                        title: Text(isCurrent ? '${d.deviceName}（本机）' : d.deviceName),
-                        subtitle: Text('${d.platform} · 最近活跃 ${d.lastSeenAt}'),
-                        trailing: IconButton(
-                          tooltip: '移除',
-                          icon: Icon(Icons.remove_circle_outline, color: theme.colorScheme.error),
-                          onPressed: () => _remove(d),
+                  child: _devices.isEmpty
+                      ? ListView(
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          children: const [
+                            SizedBox(
+                              height: 320,
+                              child: Center(child: Text('暂无已登录设备')),
+                            ),
+                          ],
+                        )
+                      : ListView.separated(
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          itemCount: _devices.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (context, index) {
+                            final d = _devices[index];
+                            final isCurrent = d.deviceId == _currentId;
+                            final busy = _removingIds.contains(d.deviceId);
+                            return ListTile(
+                              leading: Icon(_iconFor(d.platform)),
+                              title: Text(isCurrent ? '${d.deviceName}（本机）' : d.deviceName),
+                              subtitle: Text('${d.platform} · 最近活跃 ${d.lastSeenAt}'),
+                              trailing: IconButton(
+                                tooltip: '移除',
+                                icon: Icon(Icons.remove_circle_outline,
+                                    color: theme.colorScheme.error),
+                                onPressed: busy ? null : () => _remove(d),
+                              ),
+                            );
+                          },
                         ),
-                      );
-                    },
-                  ),
                 ),
     );
   }

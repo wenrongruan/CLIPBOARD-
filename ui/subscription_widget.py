@@ -42,10 +42,14 @@ class SubscriptionWidget(QWidget):
         self._setup_ui()
         self._load_subscription()
 
-    def closeEvent(self, event):
+    def cleanup(self):
+        """释放后台线程池（供父对话框关闭或视图切换时显式调用）。"""
         if self._executor is not None:
-            self._executor.shutdown(wait=False)
+            self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
+
+    def closeEvent(self, event):
+        self.cleanup()
         super().closeEvent(event)
 
     def _setup_ui(self):
@@ -219,9 +223,16 @@ class SubscriptionWidget(QWidget):
             self._executor = ThreadPoolExecutor(max_workers=1)
 
         future = self._executor.submit(self._fetch_subscription)
-        future.add_done_callback(
-            lambda f: self._subscription_loaded.emit(f)
-        )
+
+        def _emit_loaded(fut):
+            try:
+                from shiboken6 import isValid
+                if isValid(self):
+                    self._subscription_loaded.emit(fut)
+            except RuntimeError:
+                pass
+
+        future.add_done_callback(_emit_loaded)
 
     def _fill_from_local_entitlement(self):
         """在云端响应到达前，先展示本地缓存的套餐/配额，避免空白。"""
@@ -233,6 +244,7 @@ class SubscriptionWidget(QWidget):
                 Plan.BASIC: "Basic",
                 Plan.SUPER: "Super",
                 Plan.ULTIMATE: "Ultimate",
+                Plan.TEAM: "Team",
             }
             self.plan_label.setText(plan_name_map.get(ent.plan, str(ent.plan.value)))
             status_map = {"active": "有效", "expired": "已过期", "cancelled": "已取消",
@@ -278,6 +290,7 @@ class SubscriptionWidget(QWidget):
                     "basic": "Basic",
                     "super": "Super",
                     "ultimate": "Ultimate",
+                    "team": "Team",
                 }
                 plan_name = plan_name_map.get(plan, str(plan))
                 max_items = sub.get("max_records", 30)
@@ -414,6 +427,17 @@ class SubscriptionWidget(QWidget):
             if force_reply != QMessageBox.Yes:
                 self._auth_changing = False
                 return
+            try:
+                if hasattr(self.cloud_api, "clear_local_session"):
+                    self.cloud_api.clear_local_session()
+                else:
+                    from config import set_cloud_access_token, set_cloud_refresh_token, update_settings
+                    self.cloud_api.set_tokens("", "")
+                    set_cloud_access_token("")
+                    set_cloud_refresh_token("")
+                    update_settings(cloud_user_email="")
+            except Exception as clear_err:
+                logger.warning(f"强制清除本地登录态异常: {clear_err}")
             self._reset_to_logged_out()
             self._auth_changing = False
             self.logout_completed.emit()

@@ -6,7 +6,13 @@
     "author": "AladdinPic",
     "entry_point": "plugin.py",
     "min_app_version": "1.0.0",
-    "permissions": ["network", "clipboard_write"],
+    "permissions": ["network", "clipboard.write"],
     "timeout": 10,
-    "config_schema": {}
+    "config_schema": {
+        "chat_image_gen_dir": {
+            "type": "string",
+            "label": "外部生图工具目录 (chat_image_gen)",
+            "default": ""
+        }
+    }
 }

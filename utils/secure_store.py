@@ -187,6 +187,10 @@ def store_credential(key: str, value: str):
         try:
             encrypted = _dpapi_encrypt(value)
             _write_to_config(key, encrypted)
+            try:
+                _clear_legacy_key(key)
+            except Exception as cleanup_exc:
+                logger.warning(f"清理配置文件中的旧明文凭据失败: {cleanup_exc}")
             _set_active_backend("dpapi")
             return
         except Exception as e:
@@ -195,6 +199,10 @@ def store_credential(key: str, value: str):
     # 最后回退：base64 混淆（非真正加密，但防止肉眼直读）
     obfuscated = "b64:" + base64.b64encode(value.encode("utf-8")).decode("ascii")
     _write_to_config(key, obfuscated)
+    try:
+        _clear_legacy_key(key)
+    except Exception as cleanup_exc:
+        logger.warning(f"清理配置文件中的旧明文凭据失败: {cleanup_exc}")
     _set_active_backend("base64")
 
 
@@ -220,7 +228,9 @@ def retrieve_credential(key: str) -> str:
         store_credential(key, raw)
         return raw
 
-    if raw.startswith("dpapi:") and _HAS_DPAPI:
+    if raw.startswith("dpapi:"):
+        if not _HAS_DPAPI:
+            raise CredentialDecryptError(f"当前平台不支持 DPAPI 解密凭据: {key}")
         try:
             result = _dpapi_decrypt(raw)
             _set_active_backend("dpapi")

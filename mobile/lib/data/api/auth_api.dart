@@ -72,8 +72,18 @@ class AuthApi {
         'device_name': deviceName,
         'platform': platform,
       },
+      replayOn401: true,
     );
-    return CloudDevice.fromJson((data['device'] as Map).cast<String, dynamic>());
+    final raw = data['device'];
+    if (raw is Map) {
+      return CloudDevice.fromJson(raw.cast<String, dynamic>());
+    }
+    return CloudDevice(
+      deviceId: _client.deviceId,
+      deviceName: deviceName,
+      platform: platform,
+      lastSeenAt: '',
+    );
   }
 
   Future<List<CloudDevice>> listDevices() async {
@@ -89,7 +99,11 @@ class AuthApi {
   /// 移除设备。服务端会同时撤销该设备的 refresh token，
   /// 所以移除**本机**等同于退出登录，调用方需要据此处理。
   Future<void> removeDevice(String deviceId) async {
-    await _client.send('DELETE', '/api/v1/devices/${Uri.encodeComponent(deviceId)}');
+    await _client.send(
+      'DELETE',
+      '/api/v1/devices/${Uri.encodeComponent(deviceId)}',
+      replayOn401: true,
+    );
   }
 
   Future<void> _saveTokensFrom(Map<String, dynamic> data) async {

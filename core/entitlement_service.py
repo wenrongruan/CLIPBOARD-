@@ -112,6 +112,7 @@ class EntitlementService(QObject):
         self._load_from_meta_locked()
 
     def set_cloud_api(self, cloud_api: Optional[CloudAPIClient]) -> None:
+        emit_ent = None
         with self._lock:
             if cloud_api is not self._cloud_api:
                 self._account_generation += 1
@@ -120,7 +121,10 @@ class EntitlementService(QObject):
                 self._last_refresh_failed = False
                 self._current = Entitlement()
                 self._persist_locked(None)
+                emit_ent = self._current
             self._cloud_api = cloud_api
+        if emit_ent is not None:
+            self.entitlement_changed.emit(emit_ent)
 
     # ---------- 读 ----------
 
@@ -143,8 +147,14 @@ class EntitlementService(QObject):
             return False, "当前套餐暂不支持文件云同步。"
         # 离线宽限期已到期且最近一次缓存很旧 → 拒绝（服务端校验也会兜底）
         now = int(time.time())
-        if e.offline_grace_until and now > e.offline_grace_until:
+        if e.offline_grace_until <= 0 or now > e.offline_grace_until:
             return False, "长时间未能连接云端确认订阅，功能暂时停用，请联网后重试。"
+        # 缓存超过 TTL 自动触发一次后台刷新，防止常驻托盘状态长期陈旧
+        if e.fetched_at and (now - e.fetched_at > _CACHE_TTL_SEC) and self._cloud_api is not None:
+            try:
+                self.refresh_async()
+            except Exception:
+                pass
         return True, ""
 
     def can_upload(self, size: int) -> Tuple[bool, str]:
@@ -232,7 +242,8 @@ class EntitlementService(QObject):
             self._refresh_in_progress = False
             self._last_refresh_failed = False
             self._persist_locked(None)
-        self.entitlement_changed.emit(self._current)
+            current = self._current
+        self.entitlement_changed.emit(current)
 
     def record_local_upload(self, size: int) -> None:
         """乐观更新本地 files_used_bytes，避免连续上传时本地预检过于乐观。
@@ -264,6 +275,19 @@ class EntitlementService(QObject):
         try:
             data = cloud_api.get_subscription()
         except CloudAPIError as e:
+            if e.status_code == 401:
+                logger.info("EntitlementService 收到 401，降级为免费态")
+                emit_ent = None
+                with self._lock:
+                    if generation == self._account_generation:
+                        self._refresh_in_progress = False
+                        self._last_refresh_failed = True
+                        self._current = Entitlement()
+                        self._persist_locked(None)
+                        emit_ent = self._current
+                if emit_ent is not None:
+                    self.entitlement_changed.emit(emit_ent)
+                return
             logger.info(f"EntitlementService 刷新失败（走缓存兜底）: {e}")
             self._extend_grace_on_error(generation)
             return
@@ -273,7 +297,12 @@ class EntitlementService(QObject):
             return
 
         plan = Plan.parse(data.get("plan", "free"))
-        status = (data.get("status") or "active").lower()
+        # 缺省 status 改为 fail-closed（仅有 plan 且明确非 free 时，缺省视作 inactive；若 free 默认 active）
+        raw_status = data.get("status")
+        if raw_status is None or str(raw_status).strip() == "":
+            status = "active" if plan == Plan.FREE else "inactive"
+        else:
+            status = str(raw_status).strip().lower()
         files_block = data.get("files") if isinstance(data.get("files"), dict) else {}
         quota = int(files_block.get("quota_bytes") or data.get("files_quota_bytes") or _default_quota_for(plan))
         used = int(files_block.get("used_bytes") or data.get("files_used_bytes") or 0)
@@ -303,7 +332,7 @@ class EntitlementService(QObject):
         if share_raw is None:
             can_share_link = plan != Plan.FREE and status == "active"
         else:
-            can_share_link = bool(share_raw)
+            can_share_link = bool(share_raw) and status == "active"
 
         now = int(time.time())
         ent = Entitlement(

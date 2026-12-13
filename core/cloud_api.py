@@ -29,6 +29,7 @@ CloudAPIError / CreditCheckResult / CreditCheckStatus / requires_plugin_permissi
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Optional
 
 from config import (
@@ -105,8 +106,8 @@ class CloudAPIClient:
     def _handle_auth_response(self, data: dict, email: str):
         return self._http._handle_auth_response(data, email)
 
-    def _validate_storage_url(self, url: str, domains: set) -> bool:
-        return self._http._validate_storage_url(url, domains)
+    def _validate_storage_url(self, url: str, domains: set, *, allow_api_host: bool = True) -> bool:
+        return self._http._validate_storage_url(url, domains, allow_api_host=allow_api_host)
 
     @staticmethod
     def _apply_windows_acl(path):
@@ -121,6 +122,14 @@ class CloudAPIClient:
     @property
     def is_authenticated(self) -> bool:
         return self._http.is_authenticated
+
+    @property
+    def user_id(self) -> str:
+        return self._http.user_id
+
+    def clear_local_session(self) -> None:
+        """无条件清除本地登录态（供强制本地登出使用）。"""
+        self._http.clear_local_session()
 
     # token 状态：tests 直接读写 client._access_token / client._refresh_token_str
     @property
@@ -328,6 +337,7 @@ class CloudAPIClient:
 # 为避免 main/MainWindow/SettingsDialog 各自 new CloudAPIClient 导致 token 不同步，
 # 所有 UI/服务层都应通过 get_cloud_client() 访问。
 _cloud_client_singleton: Optional[CloudAPIClient] = None
+_cloud_client_lock = threading.RLock()
 
 
 def get_cloud_client(create_if_missing: bool = True) -> Optional[CloudAPIClient]:
@@ -337,51 +347,53 @@ def get_cloud_client(create_if_missing: bool = True) -> Optional[CloudAPIClient]
     Phase 1 起：优先走 AppContext.current().cloud_api；AppContext 还没 bootstrap
     （测试 / 早期启动）时退回旧的单例逻辑。
     """
-    # 走 AppContext 而非裸单例，避免 main 与 AppContext 各持一份不同步的 client
-    ctx_for_writeback = None
-    try:
-        from core.app_context import AppContext
-        ctx = AppContext.current()
-        if ctx.cloud_api is not None:
-            return ctx.cloud_api
-        ctx_for_writeback = ctx
-    except RuntimeError:
-        pass
-    except Exception:
-        # AppContext 模块导入异常不应连锁拖垮云端 client；走旧路径兜底
-        pass
+    with _cloud_client_lock:
+        # 走 AppContext 而非裸单例，避免 main 与 AppContext 各持一份不同步的 client
+        ctx_for_writeback = None
+        try:
+            from core.app_context import AppContext
+            ctx = AppContext.current()
+            if ctx.cloud_api is not None:
+                return ctx.cloud_api
+            ctx_for_writeback = ctx
+        except RuntimeError:
+            pass
+        except Exception:
+            # AppContext 模块导入异常不应连锁拖垮云端 client；走旧路径兜底
+            pass
 
-    global _cloud_client_singleton
-    if _cloud_client_singleton is not None:
-        return _cloud_client_singleton
-    if not create_if_missing:
-        return None
-    client = CloudAPIClient(settings().cloud_api_url)
-    access = get_cloud_access_token()
-    if access:
-        client.set_tokens(access, get_cloud_refresh_token())
-    _cloud_client_singleton = client
-    if ctx_for_writeback is not None:
-        ctx_for_writeback.cloud_api = client
-    return client
+        global _cloud_client_singleton
+        if _cloud_client_singleton is not None:
+            return _cloud_client_singleton
+        if not create_if_missing:
+            return None
+        client = CloudAPIClient(settings().cloud_api_url)
+        access = get_cloud_access_token()
+        if access:
+            client.set_tokens(access, get_cloud_refresh_token())
+        _cloud_client_singleton = client
+        if ctx_for_writeback is not None:
+            ctx_for_writeback.cloud_api = client
+        return client
 
 
 def reset_cloud_client():
     """关闭并清除单例（仅测试或完全退出时使用）"""
     global _cloud_client_singleton
-    clients = []
-    if _cloud_client_singleton is not None:
-        clients.append(_cloud_client_singleton)
-    _cloud_client_singleton = None
-    try:
-        from core.app_context import AppContext
-        ctx = AppContext.current()
-        if getattr(ctx, "cloud_api", None) is not None:
-            if ctx.cloud_api not in clients:
-                clients.append(ctx.cloud_api)
-            ctx.cloud_api = None
-    except Exception:
-        pass
+    with _cloud_client_lock:
+        clients = []
+        if _cloud_client_singleton is not None:
+            clients.append(_cloud_client_singleton)
+        _cloud_client_singleton = None
+        try:
+            from core.app_context import AppContext
+            ctx = AppContext.current()
+            if getattr(ctx, "cloud_api", None) is not None:
+                if ctx.cloud_api not in clients:
+                    clients.append(ctx.cloud_api)
+                ctx.cloud_api = None
+        except Exception:
+            pass
     for client in clients:
         try:
             client.close()

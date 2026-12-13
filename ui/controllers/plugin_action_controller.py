@@ -203,6 +203,18 @@ class PluginActionController(QObject):
             self._parent.copy_feedback_label.hide()
             return
 
+        # 校验插件是否具备写剪贴板/覆盖历史权限（兼容 clipboard.write 与 clipboard_write）
+        source_plugin_id = getattr(result, "_source_plugin_id", "") or ""
+        if source_plugin_id and self.plugin_manager is not None:
+            perms = set(self.plugin_manager.get_plugin_permissions(source_plugin_id) or ())
+            if not (perms & {"clipboard.write", "clipboard_write"}):
+                logger.warning(
+                    "插件 %s 未声明 clipboard.write 权限，已拒绝执行 %s",
+                    source_plugin_id, result.action,
+                )
+                self.show_plugin_feedback("❌ 插件未声明写入剪贴板权限", "copyFeedbackError")
+                return
+
         if result.action == PluginResultAction.COPY:
             if result.content_type == ContentType.TEXT:
                 temp_item: ClipboardItem = TextClipboardItem(
@@ -262,6 +274,7 @@ class PluginActionController(QObject):
 
     def show_plugin_feedback(self, text: str, object_name: str, show_cancel: bool = False):
         label = self._parent.copy_feedback_label
+        label.setTextFormat(Qt.PlainText)
         if show_cancel:
             label.setText(f"{text}  [✕]")
             label.mousePressEvent = lambda e: self.cancel_plugin()

@@ -165,10 +165,32 @@ class SettingsDialog(QDialog):
             return
         super().reject()
 
+    def cleanup(self):
+        """统一释放各子 Tab 的线程池与单例信号连接（幂等）。"""
+        if getattr(self, "_cleaned_up", False):
+            return
+        self._cleaned_up = True
+        for attr in ("cloud_tab", "team_tab", "plugins_tab", "lan_tab"):
+            tab = getattr(self, attr, None)
+            if tab is None:
+                continue
+            if hasattr(tab, "cleanup"):
+                try:
+                    tab.cleanup()
+                except Exception:
+                    pass
+        sub = getattr(getattr(self, "cloud_tab", None), "_subscription_widget", None)
+        if sub is not None and hasattr(sub, "cleanup"):
+            try:
+                sub.cleanup()
+            except Exception:
+                pass
+
     def closeEvent(self, event):
         if self._auth_busy():
             event.ignore()
             return
+        self.cleanup()
         super().closeEvent(event)
 
     def _on_accept(self):

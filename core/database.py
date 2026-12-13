@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import time
 import random
@@ -117,19 +118,33 @@ class DatabaseManager(AbstractDatabaseManager):
     def _ensure_db_directory(self):
         db_dir = Path(self.db_path).parent
         db_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(db_dir, 0o700)
+            except OSError:
+                pass
 
     def _init_database(self):
         with self.get_connection() as conn:
+            # 仅在初始化时设置一次 WAL，避免每个新线程连接反复争抢写锁
+            conn.execute("PRAGMA journal_mode=WAL")
             # 创建主表和索引
             conn.executescript(self.CREATE_TABLE_SQL)
 
-            # 添加复合索引用于同步查询优化
+            # 添加复合索引用于同步与热点查询优化
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_id_device ON clipboard_items(id, device_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_starred_created ON clipboard_items(is_starred, created_at DESC)"
             )
 
             # Schema 迁移: v1 → v2，新增 cloud_id 字段
             self._migrate_schema(conn)
+
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cloud_created ON clipboard_items(cloud_id, created_at DESC)"
+            )
 
             # 检查是否需要创建FTS表
             cursor = conn.execute(
@@ -143,6 +158,11 @@ class DatabaseManager(AbstractDatabaseManager):
                     logger.warning(f"FTS5不可用，搜索功能将使用LIKE: {e}")
 
             conn.commit()
+        if os.name != "nt" and self.db_path != ":memory:":
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
 
         # v3.4+：执行基于文件的迁移（sql/migrations/*.sql，按字典序）。
         # 放在 _init_database 末尾保证主表与 app_meta 已就绪；MySQL 方言迁移目录
@@ -230,8 +250,12 @@ class DatabaseManager(AbstractDatabaseManager):
                 for sql in indexes:
                     conn.execute(sql)
                 conn.execute(
-                    "CREATE UNIQUE INDEX uq_clipboard_space_hash "
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_clipboard_space_hash "
                     "ON clipboard_items(COALESCE(space_id, ''), content_hash)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_space_created_id "
+                    "ON clipboard_items(space_id, created_at DESC, id DESC)"
                 )
                 if fts_row:
                     conn.execute(fts_row[0])
@@ -362,7 +386,7 @@ class DatabaseManager(AbstractDatabaseManager):
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
         conn.execute(f"PRAGMA busy_timeout={busy_ms}")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA cache_size=-64000")  # 64MB缓存
@@ -392,10 +416,20 @@ class DatabaseManager(AbstractDatabaseManager):
         self._tls.conn = new_conn
         with self._conns_lock:
             self._all_conns.append(new_conn)
-        # 线程结束时自动回收：避免短生命周期工作线程泄漏 sqlite 连接/TLS 文件句柄
-        weakref.finalize(
-            threading.current_thread(), self._finalize_thread_conn, new_conn
-        )
+        # 线程结束时自动回收：用 weakref.ref(self) 避免强引用阻止 DatabaseManager 被 GC
+        self_ref = weakref.ref(self)
+
+        def _cleanup_conn(c=new_conn, ref=self_ref):
+            mgr = ref()
+            if mgr is not None:
+                mgr._finalize_thread_conn(c)
+            else:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+        weakref.finalize(threading.current_thread(), _cleanup_conn)
         return new_conn
 
     def _finalize_thread_conn(self, conn: sqlite3.Connection) -> None:

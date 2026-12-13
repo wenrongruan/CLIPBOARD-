@@ -63,6 +63,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
   }
 
   void _maybeLoadMore() {
+    if (_history.loadMoreError != null) return;
     if (_scroll.position.extentAfter < 400) _history.loadMore();
   }
 
@@ -74,9 +75,13 @@ class _HistoryScreenState extends State<HistoryScreen> {
 
   /// 复制到系统剪贴板，并给出触感 + 提示。复制是这个 App 最高频的动作，反馈必须即时。
   Future<void> _copy(String text, {String label = '已复制'}) async {
-    await widget.writeClipboard(text);
-    await widget.haptic();
-    if (mounted) _toast(label);
+    try {
+      await widget.writeClipboard(text);
+      await widget.haptic();
+      if (mounted) _toast(label);
+    } catch (_) {
+      if (mounted) _toast('复制失败，请稍后重试');
+    }
   }
 
   Future<void> _copyItem(CloudItem item) async {
@@ -255,14 +260,26 @@ class _HistoryScreenState extends State<HistoryScreen> {
       );
     }
 
+    final showFooter = _history.loadingMore || _history.loadMoreError != null;
     return RefreshIndicator(
       onRefresh: _refresh,
       child: ListView.builder(
         controller: _scroll,
         physics: const AlwaysScrollableScrollPhysics(),
-        itemCount: items.length + (_history.loadingMore ? 1 : 0),
+        itemCount: items.length + (showFooter ? 1 : 0),
         itemBuilder: (context, index) {
           if (index >= items.length) {
+            if (_history.loadMoreError != null) {
+              return Padding(
+                padding: const EdgeInsets.all(12),
+                child: Center(
+                  child: TextButton(
+                    onPressed: _history.loadMore,
+                    child: Text('${_history.loadMoreError!}，点击重试'),
+                  ),
+                ),
+              );
+            }
             return const Padding(
               padding: EdgeInsets.all(16),
               child: Center(child: CircularProgressIndicator(strokeWidth: 2)),

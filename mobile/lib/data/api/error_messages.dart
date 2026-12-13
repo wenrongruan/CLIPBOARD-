@@ -20,6 +20,8 @@ String describeApiError(CloudApiError e) {
     case 401:
       if (msg.contains('invalid email or password')) return '邮箱或密码错误';
       return '登录已失效，请重新登录';
+    case 402:
+      return '当前账号暂不可执行此操作，请稍后再试';
     case 403:
       if (e.isDeviceLimitReached) {
         final max = e.payload['max_devices'];
@@ -34,10 +36,12 @@ String describeApiError(CloudApiError e) {
       return '操作冲突，请刷新后重试';
     case 413:
       return '内容太大，无法上传';
+    case 422:
+      return '提交的数据格式有误，请检查后重试';
     case 429:
       if (msg.contains('15 minutes')) return '尝试次数过多，请 15 分钟后再试';
       return '操作太频繁，请稍后再试';
   }
   if (e.statusCode >= 500) return '服务器暂时不可用，请稍后重试';
-  return e.message;
+  return '请求失败，请稍后重试';
 }

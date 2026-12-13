@@ -89,6 +89,8 @@ class TagService:
         fields = []
         params: list = []
         if name is not None:
+            if not name.strip():
+                raise ValueError("tag name 不能为空")
             fields.append("name = ?")
             params.append(name)
         if color is not None:
@@ -204,7 +206,14 @@ class TagService:
         for name in deduped:
             existing = self.get_tag_by_name(space_id, name)
             if existing is None:
-                existing = self.create_tag(space_id, name)
+                try:
+                    existing = self.create_tag(space_id, name)
+                except Exception as exc:
+                    # 并发创建同名标签触发唯一约束冲突时回读已有记录
+                    if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+                        existing = self.get_tag_by_name(space_id, name)
+                    if existing is None:
+                        raise
             tag_ids.append(existing.id)
 
         now = _now_ms()

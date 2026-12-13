@@ -509,7 +509,7 @@ class SettingsStore:
             self._snapshot = new
             self._dirty = True
         self._schedule_save()
-        return self._snapshot
+        return new
 
     def replace_snapshot(self, new_snapshot: AppSettings) -> AppSettings:
         """整体替换 snapshot。"""
@@ -522,7 +522,7 @@ class SettingsStore:
             self._snapshot = new_snapshot
             self._dirty = True
         self._schedule_save()
-        return self._snapshot
+        return new_snapshot
 
     def get_raw(self, key: str, default: Any = None) -> Any:
         """读取未被 AppSettings schema 覆盖的字段(供 secure_store fallback 使用)。"""
@@ -552,9 +552,11 @@ class SettingsStore:
 
     def import_dict(self, data: dict) -> AppSettings:
         """导入完整 dict 并立即落盘。供 settings_dialog 批量写入。"""
+        self._stop_save_timer_if_main_thread()
         with self._flush_lock:
             with self._lock:
                 self._snapshot, self._extras = _snapshot_from_dict(data)
+                self._ensure_defaults_locked()
                 self._dirty = False
                 path, payload = self._capture_flush_payload_locked()
                 snapshot = self._snapshot
@@ -562,14 +564,23 @@ class SettingsStore:
                 self._write_payload(path, payload)
         return snapshot
 
+    def _stop_save_timer_if_main_thread(self) -> None:
+        timer = self._save_timer
+        if timer is None:
+            return
+        try:
+            from PySide6.QtCore import QCoreApplication, QThread
+            app = QCoreApplication.instance()
+            if app is not None and QThread.currentThread() is not app.thread():
+                return
+            timer.stop()
+        except RuntimeError:
+            pass
+
     def flush(self) -> bool:
         """手动触发落盘(应用退出时调用)。"""
-        # 先停掉防抖定时器，避免 flush 后定时器触发重复写盘
-        if self._save_timer is not None:
-            try:
-                self._save_timer.stop()
-            except RuntimeError:
-                pass  # Qt 对象已析构，忽略
+        # 仅在 Qt 主线程停掉防抖定时器，避免后台线程违反 Qt 线程亲和性
+        self._stop_save_timer_if_main_thread()
         return self._sync_flush()
 
     def _capture_flush_payload_locked(self):
@@ -579,25 +590,43 @@ class SettingsStore:
         return self._resolve_path(), _snapshot_to_dict(self._snapshot, self._extras)
 
     def _write_payload(self, path: Path, data: dict) -> bool:
-        """锁外 I/O：写文件失败仅记录日志并重置 dirty，让下次修改重新触发落盘。
-
-        Why: 过去实现在 RLock 上手动 release/acquire，破坏重入语义；若持锁期间
-        抛异常，还会导致 finally 尝试 acquire 未持有的锁。改为"锁内快照、锁外 I/O"
-        的标准模式即可消除这类陷阱。
-        """
+        """锁外原子落盘（0600 临时文件 + fsync + os.replace，避免权限 TOCTOU 窗口）。"""
+        import tempfile
+        tmp_path: Optional[Path] = None
         try:
-            tmp_path = path.with_suffix(".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            path.parent.mkdir(parents=True, exist_ok=True)
             if not IS_WINDOWS:
                 try:
-                    os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+                    os.chmod(path.parent, 0o700)
                 except OSError:
                     pass
+            fd, tmp_name = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=str(path.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                if not IS_WINDOWS:
+                    try:
+                        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+                    except OSError:
+                        pass
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             os.replace(tmp_path, path)
             return True
         except IOError as e:
             logger.error(f"配置写入失败 ({path}): {e}")
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             with self._lock:
                 self._dirty = True
             return False
@@ -731,9 +760,42 @@ def get_cloud_access_token() -> str:
     return fallback
 
 
+def _clear_auth_json_field(field: str) -> None:
+    """清空 ~/.shared_clipboard/auth.json 中指定字段，避免登出后被 fallback 复活。"""
+    if IS_APPSTORE_BUILD:
+        return
+    try:
+        auth_file = Path.home() / ".shared_clipboard" / "auth.json"
+        if not auth_file.exists():
+            return
+        with open(auth_file, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+        if not isinstance(data, dict) or not data.get(field):
+            return
+        data[field] = ""
+        import tempfile
+        fd, tmp_name = tempfile.mkstemp(prefix=".auth-", suffix=".tmp", dir=str(auth_file.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            if not IS_WINDOWS:
+                try:
+                    os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, auth_file)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+    except Exception as e:
+        logger.debug(f"清理 auth.json 字段 {field} 失败: {e}")
+
+
 def set_cloud_access_token(token: str) -> None:
     from utils.secure_store import store_credential
     store_credential("cloud_access_token", token)
+    if not token:
+        _clear_auth_json_field("access_token")
 
 
 def get_cloud_refresh_token() -> str:
@@ -753,6 +815,8 @@ def get_cloud_refresh_token() -> str:
 def set_cloud_refresh_token(token: str) -> None:
     from utils.secure_store import store_credential
     store_credential("cloud_refresh_token", token)
+    if not token:
+        _clear_auth_json_field("refresh_token")
 
 
 def get_mysql_password() -> str:
@@ -904,11 +968,14 @@ def apply_profile(name: str) -> None:
     profile = s.db_profiles.get(name)
     if not profile:
         return
+    raw_db = profile.get("mysql_database", s.mysql.database)
+    if raw_db:
+        validate_mysql_database_name(str(raw_db))
     new_mysql = MysqlConnection(
-        host=profile.get("mysql_host", s.mysql.host),
-        port=int(profile.get("mysql_port", s.mysql.port)),
-        user=profile.get("mysql_user", s.mysql.user),
-        database=profile.get("mysql_database", s.mysql.database),
+        host=str(profile.get("mysql_host", s.mysql.host)),
+        port=_as_int(profile.get("mysql_port"), s.mysql.port, 1, 65535),
+        user=str(profile.get("mysql_user", s.mysql.user)),
+        database=str(raw_db),
     )
     update_settings(
         db_type=profile.get("db_type", s.db_type),

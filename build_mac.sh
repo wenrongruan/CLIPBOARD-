@@ -62,16 +62,17 @@ pip install pyinstaller
 
 echo ""
 echo "[5/5] 打包应用..."
-pyinstaller --onefile --windowed \
+ICON_ARG=""
+[ -f "icons/AppIcon.icns" ] && ICON_ARG="--icon=icons/AppIcon.icns"
+
+pyinstaller --onedir --windowed --noconfirm \
     --name "共享剪贴板" \
     --osx-bundle-identifier "com.wenrongruan.sharedclipboard" \
-    --add-data "core:core" \
-    --add-data "ui:ui" \
-    --add-data "utils:utils" \
+    $ICON_ARG \
+    --add-data "icons:icons" \
     --add-data "sql/migrations:sql/migrations" \
-    --add-data "i18n_strings:i18n_strings" \
     --add-data "plugins:plugins" \
-    --add-data "Info.plist:." \
+    --collect-submodules keyring \
     --collect-submodules zeroconf \
     --collect-submodules av \
     --collect-binaries av \
@@ -79,6 +80,21 @@ pyinstaller --onefile --windowed \
     --hidden-import "PySide6.QtGui" \
     --hidden-import "PySide6.QtWidgets" \
     --hidden-import "PIL" \
+    --hidden-import "pymysql" \
+    --hidden-import "httpx" \
+    --hidden-import "ifaddr" \
+    --hidden-import "cryptography" \
+    --hidden-import "keyring" \
+    --hidden-import "keyring.backends.macOS" \
+    --hidden-import "core.source_app.macos" \
+    --hidden-import "core.lan.mac" \
+    --hidden-import "core.lan.network" \
+    --hidden-import "core.lan.identity" \
+    --hidden-import "core.lan.clipboard" \
+    --hidden-import "core.lan.screen" \
+    --hidden-import "core.lan.video" \
+    --hidden-import "ui.lan_screen_window" \
+    --hidden-import "ui.lan_screen_banner" \
     --hidden-import "AppKit" \
     --hidden-import "Foundation" \
     --hidden-import "Cocoa" \
@@ -125,18 +141,20 @@ if [[ -n "${DEVID_SIGN_CERT:-}" ]]; then
     done
 
     # (3) framework 内嵌的 .app（如 Python.app），深度从深到浅
-    find "$APP_BUNDLE/Contents/Frameworks" -type d -name "*.app" 2>/dev/null \
-        | sort -r | while read inner_app; do
-        codesign --force --sign "$DEVID_SIGN_CERT" \
-            --options runtime --timestamp "$inner_app"
-    done
+    if [ -d "$APP_BUNDLE/Contents/Frameworks" ]; then
+        find "$APP_BUNDLE/Contents/Frameworks" -type d -name "*.app" \
+            | sort -r | while read -r inner_app; do
+            codesign --force --sign "$DEVID_SIGN_CERT" \
+                --options runtime --timestamp "$inner_app"
+        done
 
-    # (4) framework bundle 本身（按路径深度从深到浅）
-    find "$APP_BUNDLE/Contents/Frameworks" -type d -name "*.framework" 2>/dev/null \
-        | awk '{print length, $0}' | sort -rn | cut -d' ' -f2- | while read fw; do
-        codesign --force --sign "$DEVID_SIGN_CERT" \
-            --options runtime --timestamp "$fw"
-    done
+        # (4) framework bundle 本身（按路径深度从深到浅）
+        find "$APP_BUNDLE/Contents/Frameworks" -type d -name "*.framework" \
+            | awk '{print length, $0}' | sort -rn | cut -d' ' -f2- | while read -r fw; do
+            codesign --force --sign "$DEVID_SIGN_CERT" \
+                --options runtime --timestamp "$fw"
+        done
+    fi
 
     # (5) 主 App Bundle（带 Entitlements.devid.plist，覆盖主可执行签名）
     codesign --force \
@@ -176,8 +194,9 @@ echo "安装方法："
 echo "  将 '共享剪贴板.app' 拖到 '应用程序' 文件夹"
 echo ""
 
-# 打开 dist 文件夹
-open dist/
-
-echo "按回车键退出..."
-read
+# 仅在交互终端下自动打开目录并等待确认，避免 CI/脚本调用卡死
+if [ -t 0 ]; then
+    open dist/
+    echo "按回车键退出..."
+    read -r
+fi

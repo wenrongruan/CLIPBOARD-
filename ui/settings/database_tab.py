@@ -356,11 +356,12 @@ class DatabaseTab(QWidget):
         # 持久化时剥掉明文密码——密码只通过 keyring 保存。
         profile_snapshot["mysql_password"] = ""
 
-        profile_name = self.profile_combo.currentText()
-        profiles = dict(settings().db_profiles)
-        profiles[profile_name] = profile_snapshot
-        update_settings(db_profiles=profiles)
+        profile_name = self.profile_combo.currentText().strip()
+        if profile_name:
+            profiles = dict(settings().db_profiles)
+            profiles[profile_name] = profile_snapshot
+            update_settings(db_profiles=profiles)
 
-        result = {"active_profile": profile_name}
+        result = {"active_profile": profile_name} if profile_name else {}
         result.update(db_settings)
         return result

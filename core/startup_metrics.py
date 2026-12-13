@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ class StartupMetrics:
 
     def __init__(self, started_at: Optional[float] = None):
         self._started_at = time.perf_counter() if started_at is None else started_at
+        self._lock = threading.Lock()
         self._events: List[StartupEvent] = []
 
     @contextmanager
@@ -30,39 +32,43 @@ class StartupMetrics:
             ok = True
         finally:
             ended = time.perf_counter()
-            self._events.append(
-                StartupEvent(
-                    name=name,
-                    started_ms=(started - self._started_at) * 1000,
-                    duration_ms=(ended - started) * 1000,
-                    ok=ok,
-                )
+            event = StartupEvent(
+                name=name,
+                started_ms=(started - self._started_at) * 1000,
+                duration_ms=(ended - started) * 1000,
+                ok=ok,
             )
+            with self._lock:
+                self._events.append(event)
 
     def mark(self, name: str) -> None:
         now = time.perf_counter()
-        self._events.append(
-            StartupEvent(
-                name=name,
-                started_ms=(now - self._started_at) * 1000,
-                duration_ms=0.0,
-                ok=True,
-            )
+        event = StartupEvent(
+            name=name,
+            started_ms=(now - self._started_at) * 1000,
+            duration_ms=0.0,
+            ok=True,
         )
+        with self._lock:
+            self._events.append(event)
 
     def events(self) -> list[StartupEvent]:
-        return list(self._events)
+        with self._lock:
+            return list(self._events)
 
     def total_ms(self) -> float:
-        if not self._events:
+        events = self.events()
+        if not events:
             return 0.0
-        return max(event.started_ms + event.duration_ms for event in self._events)
+        return max(event.started_ms + event.duration_ms for event in events)
 
     def format_summary(self) -> str:
-        if not self._events:
+        events = self.events()
+        if not events:
             return "startup: no events"
         parts = [
             f"{event.name}={event.duration_ms:.1f}ms{'!' if not event.ok else ''}"
-            for event in self._events
+            for event in events
         ]
-        return f"startup total={self.total_ms():.1f}ms; " + ", ".join(parts)
+        total = max(event.started_ms + event.duration_ms for event in events)
+        return f"startup total={total:.1f}ms; " + ", ".join(parts)

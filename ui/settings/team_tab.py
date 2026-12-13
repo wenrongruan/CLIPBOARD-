@@ -87,6 +87,18 @@ class TeamTab(QWidget):
         """
         self._cloud_api = cloud_api
         self._maybe_refresh_entitlement()
+        if cloud_api is None:
+            self._rebuild()
+
+    def cleanup(self) -> None:
+        """断开对单例 entitlement_service 的订阅，防止设置对话框关闭后悬挂回调。"""
+        if self._entitlement_service is not None:
+            try:
+                self._entitlement_service.entitlement_changed.disconnect(
+                    self._on_entitlement_changed
+                )
+            except (RuntimeError, TypeError):
+                pass
 
     # ---- 档位刷新 ----
 

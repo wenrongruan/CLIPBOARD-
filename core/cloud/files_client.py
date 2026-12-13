@@ -110,6 +110,7 @@ class FilesClient:
         progress_cb=None,
         extra_headers: Optional[dict] = None,
         default_content_type: Optional[str] = "application/octet-stream",
+        cancel_check=None,
     ) -> str:
         """向 OSS presigned URL 发 PUT（支持分片）。
 
@@ -120,7 +121,9 @@ class FilesClient:
           此时客户端若硬加会导致 V4 SignatureDoesNotMatch。
         返回响应 header 的 ETag（去引号）；非 2xx 抛 CloudAPIError。
         """
-        if not self._http._validate_storage_url(url, self._http._ALLOWED_UPLOAD_DOMAINS):
+        if not self._http._validate_storage_url(
+            url, self._http._ALLOWED_UPLOAD_DOMAINS, allow_api_host=False,
+        ):
             # Why 只报 host：完整 presigned URL 的查询串里带签名与 AccessKeyId，
             # 这个异常文本最终会被写进 cloud_files.last_error / 日志 / UI，
             # 泄露后攻击者可在过期前直接 PUT。
@@ -143,6 +146,8 @@ class FilesClient:
                 if part_offset:
                     fp.seek(int(part_offset))
                 while remaining > 0:
+                    if cancel_check is not None and cancel_check():
+                        raise CloudAPIError("文件上传已取消", 0)
                     want = min(chunk_bytes, remaining)
                     data = fp.read(want)
                     if not data:
@@ -170,6 +175,7 @@ class FilesClient:
                     continue
                 request_headers[str(key)] = str(value)
 
+        host = urlparse(url).hostname or "<unknown>"
         try:
             resp = self._http._client.put(
                 url,
@@ -177,10 +183,12 @@ class FilesClient:
                 headers=request_headers,
                 timeout=httpx.Timeout(connect=10.0, read=120.0, write=300.0, pool=300.0),
             )
+        except CloudAPIError:
+            raise
         except httpx.HTTPError as e:
-            raise CloudAPIError(f"OSS 上传失败: {e}", 0)
+            raise CloudAPIError(f"OSS 上传失败 ({type(e).__name__}, host={host})", 0)
 
-        if resp.status_code >= 400:
+        if not (200 <= resp.status_code < 300):
             raise CloudAPIError(
                 f"OSS 上传返回 {resp.status_code}: {resp.text[:200]}", resp.status_code,
             )
@@ -194,39 +202,64 @@ class FilesClient:
         return etag.strip('"')
 
     def download_file_to(
-        self, url: str, dest_path: str, progress_cb=None,
+        self,
+        url: str,
+        dest_path: str,
+        progress_cb=None,
+        *,
+        cancel_check=None,
+        max_bytes: Optional[int] = None,
+        expected_size: Optional[int] = None,
+        expected_sha256: Optional[str] = None,
     ) -> int:
-        """从 presigned URL 流式下载到本地文件；返回字节数。"""
+        """从 presigned URL 流式下载到本地文件；先校验大小与 SHA-256 再原子替换目标文件。"""
         if not self._http._validate_storage_url(url, self._http._ALLOWED_DOWNLOAD_DOMAINS):
             host = urlparse(url).hostname or "<unknown>"
             logger.error(f"下载域名被拒绝: host={host}")
             raise CloudAPIError(f"下载域名被拒绝: {host}", 0)
 
+        import hashlib as _hashlib
+        import secrets as _secrets
         import time as _time
+
+        hard_limit = max_bytes if max_bytes is not None else self._http.FILE_SIZE_HARD_LIMIT
+        if expected_size is not None and expected_size > 0:
+            hard_limit = min(hard_limit, int(expected_size))
         total_bytes = 0
         expected = 0
         last_emit_ts = 0.0
         last_emit = 0
-        tmp_path = dest_path + ".part"
+        tmp_path = f"{dest_path}.dl-{os.getpid()}-{_secrets.token_hex(4)}.tmp"
+        hasher = _hashlib.sha256() if expected_sha256 else None
+        host = urlparse(url).hostname or "<unknown>"
         _success = False
         try:
             with self._http._client.stream(
                 "GET", url,
                 timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=300.0),
+                follow_redirects=False,
             ) as resp:
-                if resp.status_code >= 400:
+                if not (200 <= resp.status_code < 300):
                     raise CloudAPIError(
                         f"OSS 下载返回 {resp.status_code}", resp.status_code,
                     )
                 cl = resp.headers.get("Content-Length")
                 if cl and cl.isdigit():
                     expected = int(cl)
+                    if expected > hard_limit:
+                        raise CloudAPIError(f"下载文件大小超过上限 ({expected} > {hard_limit})", 0)
                 with open(tmp_path, "wb") as f:
                     for chunk in resp.iter_bytes(1 << 20):
+                        if cancel_check is not None and cancel_check():
+                            raise CloudAPIError("文件下载已取消", 0)
                         if not chunk:
                             continue
-                        f.write(chunk)
                         total_bytes += len(chunk)
+                        if total_bytes > hard_limit:
+                            raise CloudAPIError(f"下载文件大小超过上限 ({hard_limit} bytes)", 0)
+                        f.write(chunk)
+                        if hasher is not None:
+                            hasher.update(chunk)
                         now = _time.monotonic()
                         if progress_cb is not None and (
                             now - last_emit_ts >= 0.2
@@ -238,10 +271,17 @@ class FilesClient:
                                 pass
                             last_emit_ts = now
                             last_emit = total_bytes
+            if expected_size is not None and total_bytes != int(expected_size):
+                raise CloudAPIError("下载文件大小不匹配", 0)
+            if hasher is not None and expected_sha256:
+                if hasher.hexdigest().lower() != expected_sha256.lower():
+                    raise CloudAPIError("下载文件校验和不匹配", 0)
             os.replace(tmp_path, dest_path)
             _success = True
+        except CloudAPIError:
+            raise
         except httpx.HTTPError as e:
-            raise CloudAPIError(f"OSS 下载网络错误: {e}", 0)
+            raise CloudAPIError(f"OSS 下载网络错误 ({type(e).__name__}, host={host})", 0)
         finally:
             if not _success:
                 try:

@@ -18,6 +18,7 @@ from core.cloud.http import (
     CloudAPIError,
     CreditCheckResult,
     CreditCheckStatus,
+    quote_path_segment,
     requires_plugin_permission,
 )
 
@@ -34,9 +35,8 @@ class AuthClient:
         self._facade = facade
         self._http = facade._http  # 直读 http 状态（token / base_url）
 
-    # ========== 认证接口 ==========
+    # ========== 认证接口（禁止插件通过代理调用） ==========
 
-    @requires_plugin_permission("network")
     def register(self, email: str, password: str, display_name: str = None) -> dict:
         """注册新用户，返回用户信息和 tokens"""
         payload = {"email": email, "password": password, "device_id": settings().device_id}
@@ -48,7 +48,6 @@ class AuthClient:
         self._http._handle_auth_response(data, email)
         return data
 
-    @requires_plugin_permission("network")
     def login(self, email: str, password: str) -> dict:
         """登录，返回 tokens"""
         payload = {"email": email, "password": password, "device_id": settings().device_id}
@@ -57,7 +56,6 @@ class AuthClient:
         self._http._handle_auth_response(data, email)
         return data
 
-    @requires_plugin_permission("network")
     def refresh_token(self) -> bool:
         """使用 refresh_token 刷新 access_token。委托给 HttpClient.refresh_token。
         Why: _request 的 401 自动重试路径必须直接调用 HttpClient.refresh_token,
@@ -65,27 +63,18 @@ class AuthClient:
         """
         return self._http.refresh_token()
 
-    @requires_plugin_permission("network")
     def logout(self):
         """退出登录，清除本地 tokens"""
-        from config import set_cloud_access_token, set_cloud_refresh_token, update_settings
-
         try:
             self._facade._request("POST", "/api/v1/auth/logout", auth_required=True)
         except CloudAPIError as e:
             logger.warning(f"服务端 logout 失败（仍清除本地 token）: {e}")
 
-        self._http._access_token = None
-        self._http._refresh_token_str = None
-        set_cloud_access_token("")
-        set_cloud_refresh_token("")
-        update_settings(cloud_user_email="")
-        self._http._update_auth_json("", "")
+        self._http.clear_local_session()
         logger.info("已退出云端登录")
 
     # ========== 设备接口 ==========
 
-    @requires_plugin_permission("network")
     def register_device(self, device_id: str, device_name: str, platform: str) -> bool:
         """注册当前设备"""
         try:
@@ -162,7 +151,7 @@ class AuthClient:
 
     # ========== AI 生图接口 ==========
 
-    @requires_plugin_permission("network")
+    @requires_plugin_permission("credits")
     def ai_generate(self, provider: str, model: str, prompt: str, task_uuid: str,
                     size: str = "2K", aspect_ratio: str = "1:1", n: int = 1,
                     **extra) -> dict:
@@ -179,11 +168,13 @@ class AuthClient:
     @requires_plugin_permission("network")
     def ai_poll_task(self, task_uuid: str) -> dict:
         """查询 AI 生图任务状态（万相异步轮询用）。"""
-        response = self._facade._request("GET", f"/api/v1/ai/task/{task_uuid}")
+        safe_uuid = quote_path_segment(task_uuid, "task_uuid")
+        response = self._facade._request("GET", f"/api/v1/ai/task/{safe_uuid}")
         return response.json()
 
     @requires_plugin_permission("network")
     def ai_cancel_task(self, task_uuid: str) -> dict:
         """取消 AI 生图任务。"""
-        response = self._facade._request("POST", f"/api/v1/ai/task/{task_uuid}/cancel")
+        safe_uuid = quote_path_segment(task_uuid, "task_uuid")
+        response = self._facade._request("POST", f"/api/v1/ai/task/{safe_uuid}/cancel")
         return response.json()

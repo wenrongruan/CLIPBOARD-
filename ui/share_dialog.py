@@ -94,7 +94,8 @@ class ShareLinkDialog(QDialog):
         v = QVBoxLayout(page)
         v.setSpacing(10)
 
-        space_text = "个人空间" if not self._space_id else f"空间 {self._space_id[:8]}"
+        import html as _html
+        space_text = "个人空间" if not self._space_id else f"空间 {_html.escape(str(self._space_id)[:8], quote=True)}"
         info = QLabel(f"将分享 <b>{len(self._items)}</b> 条记录，来自 {space_text}")
         info.setTextFormat(Qt.RichText)
         v.addWidget(info)

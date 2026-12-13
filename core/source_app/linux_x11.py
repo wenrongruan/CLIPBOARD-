@@ -80,6 +80,8 @@ class X11SourceAppProvider(SourceAppProvider):
                 if isinstance(raw, bytes):
                     parts = raw.split(b"\x00")
                     parts = [p.decode("utf-8", "replace") for p in parts if p]
+                elif isinstance(raw, str):
+                    parts = [p for p in raw.split("\x00") if p]
                 else:
                     parts = [str(p) for p in raw if p]
                 if len(parts) >= 2:

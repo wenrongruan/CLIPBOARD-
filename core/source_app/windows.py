@@ -108,6 +108,8 @@ class WindowsSourceAppProvider(SourceAppProvider):
                     exe_path = ""
             except Exception:
                 pass
+        if pid and not exe_path and self._ctypes is not None:
+            exe_path = self._query_process_image_ctypes(pid)
 
         if not exe_base and exe_path:
             exe_base = os.path.basename(exe_path)
@@ -121,11 +123,57 @@ class WindowsSourceAppProvider(SourceAppProvider):
 
     # --- ctypes 路径 ---------------------------------------------------
 
-    def _get_via_ctypes(self) -> SourceApp:  # pragma: no cover - 真实跑需要 Windows
+    def _configure_ctypes_signatures(self) -> None:
+        if getattr(self, "_ctypes_configured", False):
+            return
         ctypes = self._ctypes
         wintypes = self._wintypes
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        self._ctypes_configured = True
+
+    def _query_process_image_ctypes(self, pid_value: int) -> str:
+        try:
+            self._configure_ctypes_signatures()
+            ctypes = self._ctypes
+            wintypes = self._wintypes
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_value)
+            if not h:
+                return ""
+            try:
+                size = wintypes.DWORD(1024)
+                path_buf = ctypes.create_unicode_buffer(size.value)
+                if kernel32.QueryFullProcessImageNameW(h, 0, path_buf, ctypes.byref(size)):
+                    return path_buf.value or ""
+            finally:
+                kernel32.CloseHandle(h)
+        except Exception:
+            pass
+        return ""
+
+    def _get_via_ctypes(self) -> SourceApp:  # pragma: no cover - 真实跑需要 Windows
+        self._configure_ctypes_signatures()
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        user32 = ctypes.windll.user32
 
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
@@ -141,18 +189,7 @@ class WindowsSourceAppProvider(SourceAppProvider):
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
 
-        exe_path = ""
-        if pid.value:
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
-            if h:
-                try:
-                    size = wintypes.DWORD(1024)
-                    path_buf = ctypes.create_unicode_buffer(size.value)
-                    if kernel32.QueryFullProcessImageNameW(h, 0, path_buf, ctypes.byref(size)):
-                        exe_path = path_buf.value or ""
-                finally:
-                    kernel32.CloseHandle(h)
+        exe_path = self._query_process_image_ctypes(pid.value) if pid.value else ""
 
         # 某些情况下可用 psutil 兜底
         if not exe_path and self._psutil is not None and pid.value:

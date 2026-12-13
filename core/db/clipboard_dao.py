@@ -235,45 +235,66 @@ class ClipboardDAO:
     ) -> bool:
         """更新条目内容（用于插件 REPLACE 操作）。
 
-        当 content_type 从 image 切到 text（或反向）时，另一类载荷列必须显式清空，
-        否则数据库行会同时残留 image_data/image_thumbnail 和 text_content，后续读取逻辑
-        可能按旧 content_type 误判。
+        按最终 content_type 构造唯一列集合，替换图片时同步重建/清空缩略图，
+        并捕获唯一约束冲突防止替换操作崩溃。
         """
         from utils.hash_utils import compute_content_hash
 
-        def operation(conn) -> bool:
-            fields = []
-            params = []
-            hash_source = None
+        updates: dict = {}
+        hash_source = None
+
+        if content_type == "text":
+            updates["content_type"] = "text"
+            updates["image_data"] = None
+            updates["image_thumbnail"] = None
             if text_content is not None:
-                fields.append("text_content = ?")
-                params.append(text_content)
-                fields.append("preview = ?")
-                params.append(text_content[:100] if text_content else "")
+                updates["text_content"] = text_content
+                updates["preview"] = text_content[:100] if text_content else ""
+                hash_source = text_content
+        elif content_type == "image":
+            updates["content_type"] = "image"
+            updates["text_content"] = None
+            updates["preview"] = ""
+            if image_data is not None:
+                updates["image_data"] = image_data
+                hash_source = image_data
+                try:
+                    from utils.image_utils import create_thumbnail
+                    updates["image_thumbnail"] = create_thumbnail(image_data)
+                except Exception:
+                    updates["image_thumbnail"] = None
+        else:
+            if content_type is not None:
+                updates["content_type"] = content_type
+            if text_content is not None:
+                updates["text_content"] = text_content
+                updates["preview"] = text_content[:100] if text_content else ""
                 hash_source = text_content
             if image_data is not None:
-                fields.append("image_data = ?")
-                params.append(image_data)
+                updates["image_data"] = image_data
                 hash_source = image_data
-            if content_type is not None:
-                fields.append("content_type = ?")
-                params.append(content_type)
-                if content_type == "text":
-                    fields.append("image_data = NULL")
-                    fields.append("image_thumbnail = NULL")
-                elif content_type == "image":
-                    fields.append("text_content = NULL")
-                    fields.append("preview = ?")
-                    params.append("")
-            if hash_source is not None:
-                fields.append("content_hash = ?")
-                params.append(compute_content_hash(hash_source))
-            if not fields:
+                try:
+                    from utils.image_utils import create_thumbnail
+                    updates["image_thumbnail"] = create_thumbnail(image_data)
+                except Exception:
+                    updates["image_thumbnail"] = None
+
+        if hash_source is not None:
+            updates["content_hash"] = compute_content_hash(hash_source)
+        if not updates:
+            return False
+
+        def operation(conn) -> bool:
+            cols = list(updates.keys())
+            assignments = ", ".join(f"{col} = ?" for col in cols)
+            params = tuple(updates[col] for col in cols) + (item_id,)
+            sql = f"UPDATE clipboard_items SET {assignments} WHERE id = ?"
+            try:
+                rowcount, _ = self._execute_write(conn, sql, params)
+                return rowcount > 0
+            except _INTEGRITY_ERRORS as exc:
+                logger.warning("更新条目内容触发内容哈希唯一冲突 (id=%s): %s", item_id, exc)
                 return False
-            params.append(item_id)
-            sql = f"UPDATE clipboard_items SET {', '.join(fields)} WHERE id = ?"
-            rowcount, _ = self._execute_write(conn, sql, tuple(params))
-            return rowcount > 0
 
         return self.db.execute_with_retry(operation)
 

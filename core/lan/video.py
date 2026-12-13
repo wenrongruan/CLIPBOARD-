@@ -255,6 +255,7 @@ class ScreenStreamWorker(threading.Thread):
         on_state: Callable[[str, str], None],
         capturer_factory: Callable[[], object] = create_capturer,
         encoder_factory: Callable[..., H264Encoder] = H264Encoder,
+        initial_stream_id: int = 0,
     ) -> None:
         super().__init__(daemon=True, name="LAN-ScreenStream")
         self._send_packet = send_packet
@@ -272,7 +273,7 @@ class ScreenStreamWorker(threading.Thread):
         self._quality = normalize_quality(quality)
         self._config_gen = 1
         self._kf_gen = 1
-        self._stream_id = 0
+        self._stream_id = int(initial_stream_id) & 0xFFFF
 
     def reconfigure(self, display_id: Optional[str] = None, quality: Optional[str] = None) -> None:
         with self._lock:
@@ -372,6 +373,8 @@ class ScreenStreamWorker(threading.Thread):
                     frame.display.id,
                     frame.display.left,
                     frame.display.top,
+                    frame.display.width,
+                    frame.display.height,
                     frame.width,
                     frame.height,
                     enc_w,
@@ -415,9 +418,6 @@ class ScreenStreamWorker(threading.Thread):
                     continue
 
                 static_streak = 0
-                prev_raw = raw_bytes
-                if force_kf:
-                    applied_kf_gen = kf_gen
 
                 try:
                     packets = encoder.encode_bgra(
@@ -432,8 +432,17 @@ class ScreenStreamWorker(threading.Thread):
                     self._on_state("error", "codec")
                     return
 
+                # 仅在编码器实际产出包后才提交 prev_raw / applied_kf_gen，避免硬件编码器
+                # 首次缓冲帧返回空包时后续静止画面永久跳过编码导致“等待画面”卡死。
+                if packets:
+                    prev_raw = raw_bytes
+                    if force_kf and any(is_kf for _, is_kf in packets):
+                        applied_kf_gen = kf_gen
+
                 pts_ms = int((time.monotonic() - start_mono) * 1000) & 0xFFFFFFFF
                 for payload, is_kf in packets:
+                    if self._stop_event.is_set():
+                        break
                     flags = FLAG_KEYFRAME if is_kf else 0
                     self._send_packet(self._stream_id, flags, pts_ms, payload)
 
@@ -449,6 +458,17 @@ class ScreenStreamWorker(threading.Thread):
                     pass
 
 
+class _LockedDeque(list):
+    """薄包装，保留原子条件锁过滤能力的同时兼容测试里的 .qsize() / .get_nowait() 断言。"""
+    def qsize(self) -> int:
+        return len(self)
+
+    def get_nowait(self):
+        if not self:
+            raise queue.Empty
+        return self.pop(0)
+
+
 class VideoDecodeWorker(threading.Thread):
     """Controller-side background thread: decode Annex-B packets -> latest QImage slot."""
 
@@ -457,14 +477,18 @@ class VideoDecodeWorker(threading.Thread):
         *,
         on_frame_ready: Callable[[], None],
         on_request_keyframe: Callable[[], None],
+        on_error: Optional[Callable[[str], None]] = None,
         decoder_factory: Callable[[], H264Decoder] = H264Decoder,
     ) -> None:
         super().__init__(daemon=True, name="LAN-VideoDecode")
         self._on_frame_ready = on_frame_ready
         self._on_request_keyframe = on_request_keyframe
+        self._on_error = on_error
         self._decoder_factory = decoder_factory
 
-        self._queue: queue.Queue = queue.Queue(maxsize=32)
+        self._queue_max = 32
+        self._queue: _LockedDeque = _LockedDeque()
+        self._queue_cond = threading.Condition()
         self._stop_event = threading.Event()
         self._slot_lock = threading.Lock()
         self._latest_image = None
@@ -484,43 +508,38 @@ class VideoDecodeWorker(threading.Thread):
                 return
             self._need_keyframe = True
             self._reset_pending = True
-        # Drop stale packets from older streams while preserving packets already queued for stream_id.
-        preserved = []
-        while True:
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if item[0] == "pkt" and item[1] == stream_id:
-                preserved.append(item)
-        for item in preserved:
-            try:
-                self._queue.put_nowait(item)
-            except queue.Full:
-                break
+        # 在队列条件锁内原地过滤旧流包，严格保持 FIFO 顺序且绝不丢弃 stop 哨兵。
+        with self._queue_cond:
+            filtered = [
+                item for item in self._queue
+                if item[0] == "stop" or (item[0] == "pkt" and item[1] == stream_id)
+            ]
+            self._queue.clear()
+            self._queue.extend(filtered)
+            self._queue_cond.notify()
 
     def enqueue(self, stream_id: int, flags: int, pts_ms: int, payload: bytes) -> None:
         if self._stop_event.is_set():
             return
         pkt = ("pkt", stream_id, flags, pts_ms, payload)
-        try:
-            self._queue.put_nowait(pkt)
-        except queue.Full:
-            # Drop backlog so latency stays bounded and decoder never feeds corrupted P-frames.
-            while True:
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    break
+        dropped = False
+        with self._queue_cond:
+            if self._stop_event.is_set():
+                return
+            if len(self._queue) >= self._queue_max:
+                self._queue.clear()
+                dropped = True
+                if flags & FLAG_KEYFRAME:
+                    self._queue.append(pkt)
+                    self._queue_cond.notify()
+            else:
+                self._queue.append(pkt)
+                self._queue_cond.notify()
+        if dropped:
             with self._slot_lock:
                 self._need_keyframe = True
-            if flags & FLAG_KEYFRAME:
-                try:
-                    self._queue.put_nowait(pkt)
-                    return
-                except queue.Full:
-                    pass
-            self._maybe_request_keyframe()
+            if not (flags & FLAG_KEYFRAME):
+                self._maybe_request_keyframe()
 
     def take_latest_frame(self):
         with self._slot_lock:
@@ -531,10 +550,9 @@ class VideoDecodeWorker(threading.Thread):
 
     def stop(self) -> None:
         self._stop_event.set()
-        try:
-            self._queue.put_nowait(("stop",))
-        except queue.Full:
-            pass
+        with self._queue_cond:
+            self._queue.append(("stop",))
+            self._queue_cond.notify_all()
 
     def _maybe_request_keyframe(self) -> None:
         now = time.monotonic()
@@ -557,10 +575,12 @@ class VideoDecodeWorker(threading.Thread):
         try:
             decoder = self._decoder_factory()
             while not self._stop_event.is_set():
-                try:
-                    item = self._queue.get(timeout=0.2)
-                except queue.Empty:
-                    continue
+                with self._queue_cond:
+                    if not self._queue:
+                        self._queue_cond.wait(timeout=0.2)
+                    if not self._queue:
+                        continue
+                    item = self._queue.pop(0)
                 tag = item[0]
                 if tag == "stop":
                     return
@@ -644,6 +664,15 @@ class VideoDecodeWorker(threading.Thread):
                     self._on_frame_ready()
         except Exception as exc:
             logger.warning("LAN video decode worker exited (%s)", type(exc).__name__)
+            if self._on_error is not None and not self._stop_event.is_set():
+                try:
+                    self._on_error("codec")
+                except Exception:
+                    pass
         finally:
+            with self._slot_lock:
+                self._latest_image = None
+            with self._queue_cond:
+                self._queue.clear()
             if decoder is not None:
                 decoder.close()

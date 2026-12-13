@@ -5,7 +5,17 @@ from pathlib import Path
 
 import pytest
 
+import config
 from scripts.merge_bundle_plist import merge_bundle_plist
+
+
+def test_info_plist_version_matches_app_version():
+    plist_path = Path(__file__).resolve().parents[1] / "Info.plist"
+    with plist_path.open("rb") as stream:
+        info = plistlib.load(stream)
+    assert info["CFBundleShortVersionString"] == config.APP_VERSION
+    assert info["CFBundleVersion"] == config.APP_VERSION
+    assert info["NSSupportsSuddenTermination"] is False
 
 
 def test_merge_preserves_packaged_executable_and_icon(tmp_path):

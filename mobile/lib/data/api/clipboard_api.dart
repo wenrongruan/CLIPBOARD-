@@ -26,7 +26,14 @@ class ItemsPage {
   final int page;
   final int perPage;
 
-  bool get hasMore => page * perPage < total;
+  bool get hasMore => perPage > 0 && page * perPage < total;
+}
+
+int _parseInt(Object? raw, int fallback) {
+  if (raw is int) return raw;
+  if (raw is num) return raw.toInt();
+  if (raw is String) return int.tryParse(raw.trim()) ?? fallback;
+  return fallback;
 }
 
 /// 剪贴板条目接口。对应桌面端 `core/cloud/sync_client.py`。
@@ -92,14 +99,14 @@ class ClipboardApi {
     );
     return ItemsPage(
       items: CloudItem.parseList(data['items']),
-      total: (data['total'] as num?)?.toInt() ?? 0,
-      page: (data['page'] as num?)?.toInt() ?? page,
-      perPage: (data['per_page'] as num?)?.toInt() ?? perPage,
+      total: _parseInt(data['total'], 0),
+      page: _parseInt(data['page'], page),
+      perPage: _parseInt(data['per_page'], perPage),
     );
   }
 
   Future<void> deleteItem(int id) async {
-    await _client.send('DELETE', '/api/v1/clipboard/$id');
+    await _client.send('DELETE', '/api/v1/clipboard/$id', replayOn401: true);
   }
 
   Future<void> toggleStar(int id) async {

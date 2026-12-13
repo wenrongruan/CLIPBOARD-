@@ -225,19 +225,27 @@ class CloudLoginWidget(QWidget):
         api = self.cloud_api
         signal = self._login_done
 
+        def _safe_emit(*args):
+            try:
+                from shiboken6 import isValid
+                if isValid(self):
+                    signal.emit(*args)
+            except RuntimeError:
+                pass
+
         def _login_task():
             t0 = time.time()
             logger.debug(f"[Login#{request_id}] 开始请求云端登录 ({_mask_email(email)})")
             try:
                 result = api.login(email, password)
                 logger.debug(f"[Login#{request_id}] 登录成功，耗时 {time.time()-t0:.2f}s")
-                signal.emit(request_id, result or {}, "")
+                _safe_emit(request_id, result or {}, "")
             except CloudAPIError as e:
                 logger.warning(f"[Login#{request_id}] 登录失败（API 错误）: {e}，耗时 {time.time()-t0:.2f}s")
-                signal.emit(request_id, None, str(e))
+                _safe_emit(request_id, None, str(e))
             except Exception as e:
                 logger.warning(f"[Login#{request_id}] 登录失败（未知错误）: {e!r}，耗时 {time.time()-t0:.2f}s", exc_info=True)
-                signal.emit(request_id, None, f"连接失败: {e}")
+                _safe_emit(request_id, None, f"连接失败: {e}")
 
         future = _executor.submit(_login_task)
         _active_login_futures.add(future)

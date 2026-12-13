@@ -231,6 +231,7 @@ class ClipboardItemWidget(QWidget):
         if self.item.device_name:
             meta_text += "  ·  " + self.item.device_name
         label = QLabel(meta_text)
+        label.setTextFormat(Qt.PlainText)
         label.setObjectName("metaLabel")
         label.setToolTip(meta_text)
         label.setMinimumWidth(0)
@@ -290,7 +291,10 @@ class ClipboardItemWidget(QWidget):
         return result or item.preview or ""
 
     def _format_time(self, timestamp_ms: int) -> str:
-        dt = datetime.fromtimestamp(timestamp_ms / 1000)
+        try:
+            dt = datetime.fromtimestamp(timestamp_ms / 1000)
+        except (TypeError, OSError, ValueError, OverflowError):
+            return ""
         now = datetime.now()
 
         if dt.date() == now.date():

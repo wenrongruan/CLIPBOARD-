@@ -158,13 +158,15 @@ class AppContext:
                 if self.cloud_sync_service:
                     try:
                         if self.cloud_sync_service.stop() is False:
-                            self.cloud_sync_service._worker_thread.wait()
+                            self.cloud_sync_service._worker_thread.requestInterruption()
+                            self.cloud_sync_service._worker_thread.wait(5000)
                     except Exception:
                         logger.exception("cloud_sync_service.stop() 异常")
                 if self.file_sync_service:
                     try:
                         if self.file_sync_service.stop() is False:
-                            self.file_sync_service._worker_thread.wait()
+                            self.file_sync_service._worker_thread.requestInterruption()
+                            self.file_sync_service._worker_thread.wait(5000)
                     except Exception:
                         logger.exception("file_sync_service.stop() 异常")
                 if self.plugin_manager:

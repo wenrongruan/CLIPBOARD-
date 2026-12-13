@@ -1,5 +1,6 @@
 import logging
 import platform
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -113,12 +114,35 @@ class ClipboardMonitor(QObject):
         if s.retention_days > 0:
             self.repository.cleanup_expired_items(s.retention_days)
 
+    @staticmethod
+    def _system_clipboard_sequence() -> Optional[int]:
+        """获取系统剪贴板变更序号（用于 500ms 轮询无变化时直接短路，避免主线程反复全量拷贝大图）。"""
+        if sys.platform == "darwin":
+            try:
+                from AppKit import NSPasteboard
+                return int(NSPasteboard.generalPasteboard().changeCount())
+            except Exception:
+                return None
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+            except Exception:
+                return None
+        return None
+
     def start(self):
         if not self._monitoring:
             if self._image_executor_stopped:
                 self._image_executor = ThreadPoolExecutor(max_workers=1)
                 self._image_executor_stopped = False
             self._monitoring = True
+            self._last_skipped_text_fp = None
+            self._last_os_seq = (
+                self._system_clipboard_sequence()
+                if self.clipboard is QApplication.clipboard()
+                else None
+            )
             # 记录当前剪贴板内容，避免启动时重复保存
             self._last_text = self.clipboard.text()
             if _IS_MACOS:
@@ -185,6 +209,12 @@ class ClipboardMonitor(QObject):
                 if received is not None and received == revision():
                     return
                 self._lan_revision = None
+            if self.clipboard is QApplication.clipboard():
+                seq = self._system_clipboard_sequence()
+                last_seq = getattr(self, "_last_os_seq", None)
+                if seq is not None and last_seq is not None and seq == last_seq:
+                    return
+                self._last_os_seq = seq
             mime_data = self.clipboard.mimeData()
             if mime_data is None:
                 self._consecutive_failures = 0
@@ -248,9 +278,14 @@ class ClipboardMonitor(QObject):
         # 检查是否和上次相同
         if text == self._last_text:
             return
+        # 若此前因超长或排除来源应用被跳过，仅比对 (长度, 哈希) 指纹，不将明文密码/超大文本留在堆中
+        skipped_fp = getattr(self, "_last_skipped_text_fp", None)
+        if skipped_fp is not None and skipped_fp[0] == len(text):
+            if compute_content_hash(text) == skipped_fp[1]:
+                return
 
         if s.max_text_length > 0 and len(text) > s.max_text_length:
-            self._last_text = text
+            self._last_skipped_text_fp = (len(text), compute_content_hash(text))
             logger.info(f"文本超过最大长度限制 ({len(text)} > {s.max_text_length})，跳过")
             return
 
@@ -260,8 +295,9 @@ class ClipboardMonitor(QObject):
             self._source_app_seen_failures, getattr(s, "excluded_source_apps", ()),
         )
         if self._is_excluded(source_app_value, s):
-            self._last_text = text
+            self._last_skipped_text_fp = (len(text), compute_content_hash(text))
             return
+        self._last_skipped_text_fp = None
 
         # Why: 日志文件可能被日志收集器、备份等路径读取；原始打印前 30 字符会
         # 把剪贴板中的 token/密码等敏感内容泄漏到明文日志。仅记录长度即可。
@@ -329,11 +365,18 @@ class ClipboardMonitor(QObject):
         if image.isNull():
             return
 
+        width, height = image.width(), image.height()
+        # 防止超大像素解压炸弹在主线程分配数百 MB RGBA 缓冲区
+        from utils.image_utils import Image as _PILImage
+        max_pixels = getattr(_PILImage, "MAX_IMAGE_PIXELS", 50_000_000) or 50_000_000
+        if width <= 0 or height <= 0 or width * height > max_pixels:
+            logger.warning("剪贴板图片像素超限 (%sx%s > %s)，已跳过", width, height, max_pixels)
+            return
+
         # 快速 hash 只用于预筛；缩图会丢像素，不能据此判定两张图相同。
         fast_hash = self._fast_image_hash(image)
 
         # 将 QImage 转为原始 RGBA 字节（主线程，快速无压缩）
-        width, height = image.width(), image.height()
         image = image.convertToFormat(QImage.Format.Format_RGBA8888)
         bytes_per_line = image.bytesPerLine()
 

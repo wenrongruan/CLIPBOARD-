@@ -412,7 +412,8 @@ class MySQLDatabaseManager(AbstractDatabaseManager):
                 self._tls.last_ping_ts = now
                 return conn
             except Exception:
-                # ping 失败：清理旧连接后 fallthrough 创建新连接
+                # ping 失败：立即清掉线程本地引用再关闭旧连接，防止 _create_connection 异常残留死连接
+                self._tls.conn = None
                 self._discard_thread_conn(conn)
 
         new_conn = self._create_connection()
@@ -487,26 +488,31 @@ class MySQLDatabaseManager(AbstractDatabaseManager):
         raise Exception(f"数据库操作失败，已重试{max_retries}次: {last_error}")
 
     def execute_read(self, operation: Callable) -> Any:
-        """执行只读操作。
-        Why: 每线程连接模型下，读不再与写互斥（不同线程用不同 MySQL 会话），
-        operation 仍须在返回前把结果实体化（fetchall/list），避免返回
-        游离 cursor 后被其他调用复用同一连接的 cursor 打断。
-
-        Why commit: MySQL 默认 REPEATABLE READ 隔离级别下，同一连接上未显式
-        结束的只读事务会持续持有一个一致性快照，后续读会看到陈旧数据。
-        读完显式 commit 结束事务，下次读取时 MySQL 会开启新快照。
-        """
-        with self.get_connection() as conn:
+        """执行只读操作；遇到 2006/2013 断线时清理死连接并重连一次。"""
+        for attempt in range(2):
+            conn = None
             try:
-                return operation(conn)
-            finally:
-                try:
-                    conn.commit()
-                except Exception:
+                with self.get_connection() as conn:
                     try:
-                        conn.rollback()
-                    except Exception:
-                        pass
+                        return operation(conn)
+                    finally:
+                        try:
+                            conn.commit()
+                        except Exception:
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+            except pymysql.OperationalError as e:
+                error_code = e.args[0] if e.args else 0
+                if error_code in (2006, 2013):
+                    self._tls.conn = None
+                    if conn is not None:
+                        self._discard_thread_conn(conn)
+                    if attempt == 0:
+                        logger.warning("MySQL 读连接断开 (%s)，正在重连重试", error_code)
+                        continue
+                raise
 
     def check_connection(self) -> bool:
         """检查数据库连接"""

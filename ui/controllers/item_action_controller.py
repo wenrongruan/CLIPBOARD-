@@ -160,20 +160,29 @@ class ItemActionController(QObject):
         api = self.cloud_api
         signal = self.cloud_delete_done
 
+        def _safe_emit(sig, *args):
+            try:
+                from shiboken6 import isValid
+                if not isValid(self):
+                    return
+                sig.emit(*args)
+            except RuntimeError:
+                pass
+
         def _do_delete():
             try:
-                # Why 必须检查返回值：delete_item 在网络失败/4xx/5xx 时返回 False
-                # 而不是抛异常。旧实现忽略返回值直接 emit(True)，本地 cloud_id 被
-                # 清掉后用户以为云端已删，实际数据还在 —— 而且这条目随后会因
-                # cloud_id IS NULL 被重新推送，越删越多。
                 if api.delete_item(cloud_id):
-                    signal.emit(True, item_id, "")
+                    _safe_emit(signal, True, item_id, "")
                 else:
-                    signal.emit(False, item_id, "云端删除请求失败，请检查网络后重试")
+                    _safe_emit(signal, False, item_id, "云端删除请求失败，请检查网络后重试")
             except Exception as e:
-                signal.emit(False, item_id, str(e))
+                _safe_emit(signal, False, item_id, str(e))
 
-        self._parent._cloud_executor.submit(_do_delete)
+        executor = getattr(self._parent, "_cloud_executor", None)
+        if executor is None:
+            QMessageBox.warning(self._parent, t("error"), "云端服务正在切换，请稍后重试。")
+            return
+        executor.submit(_do_delete)
 
     def handle_cloud_delete_done(self, success: bool, item_id: int, error: str):
         if success:
@@ -201,7 +210,16 @@ class ItemActionController(QObject):
         if item.cloud_id and self.cloud_api:
             cloud_id = item.cloud_id
             api = self.cloud_api
-            self._parent._cloud_executor.submit(lambda: api.toggle_star(cloud_id))
+            executor = getattr(self._parent, "_cloud_executor", None)
+            if executor is not None:
+                def _do_toggle_star():
+                    try:
+                        if not api.toggle_star(cloud_id):
+                            logger.warning(f"云端同步收藏状态返回失败 (cloud_id={cloud_id})")
+                    except Exception as exc:
+                        logger.warning(f"云端同步收藏状态失败 (cloud_id={cloud_id}): {exc}")
+
+                executor.submit(_do_toggle_star)
         elif new_starred and not item.cloud_id and self.cloud_sync_service:
             full_item = self.repository.get_item_by_id(item.id)
             if full_item:
@@ -226,23 +244,32 @@ class ItemActionController(QObject):
         repo = self.repository
         signal = self.save_image_done
 
+        def _emit_save(*args):
+            try:
+                from shiboken6 import isValid
+                if not isValid(self):
+                    return
+                signal.emit(*args)
+            except RuntimeError:
+                pass
+
         def _do_save():
             try:
                 full = repo.get_item_by_id(item_id)
             except Exception as e:
                 logger.error(f"加载图片以保存失败: {e}", exc_info=True)
-                signal.emit(False, path, str(e))
+                _emit_save(False, path, str(e))
                 return
             if not isinstance(full, ImageClipboardItem) or not full.image_data:
-                signal.emit(False, path, "image_load_failed")
+                _emit_save(False, path, "image_load_failed")
                 return
             try:
                 with open(path, "wb") as f:
                     f.write(full.image_data)
-                signal.emit(True, path, "")
+                _emit_save(True, path, "")
             except Exception as e:
                 logger.error(f"写入图片文件失败: {e}", exc_info=True)
-                signal.emit(False, path, str(e))
+                _emit_save(False, path, str(e))
 
         # Why 用独立 IO 池：图片保存（读库+写盘）可能耗时较长，走共享的
         # _copy_executor 会把"点击图片条目复制"全部堵在队尾
@@ -283,9 +310,18 @@ class ItemActionController(QObject):
             except Exception as e:
                 logger.warning(f"获取图片链接失败: {e}")
                 url = ""
-            signal.emit(url)
+            try:
+                from shiboken6 import isValid
+                if isValid(self):
+                    signal.emit(url)
+            except RuntimeError:
+                pass
 
-        self._parent._cloud_executor.submit(_fetch_url)
+        executor = getattr(self._parent, "_cloud_executor", None)
+        if executor is None:
+            self.handle_image_url_done("")
+            return
+        executor.submit(_fetch_url)
 
     def handle_image_url_done(self, url: str):
         if url:

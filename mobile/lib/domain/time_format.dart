@@ -12,8 +12,9 @@ String formatRelativeTime(int millisSinceEpoch, {DateTime? now}) {
   if (diff.inMinutes < 60) return '${diff.inMinutes} 分钟前';
   if (diff.inHours < 24 && current.day == then.day) return '${diff.inHours} 小时前';
 
-  final today = DateTime(current.year, current.month, current.day);
-  final thenDay = DateTime(then.year, then.month, then.day);
+  // 用 UTC 日历日期差避免夏令时 23 小时春季跳表日将「昨天」误判为 0 天
+  final today = DateTime.utc(current.year, current.month, current.day);
+  final thenDay = DateTime.utc(then.year, then.month, then.day);
   final days = today.difference(thenDay).inDays;
   if (days == 1) return '昨天';
   if (days > 1 && days < 7) return '$days 天前';

@@ -1,6 +1,8 @@
 """Receiver-side non-intrusive floating banner shown while the peer views this screen."""
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QWidget
 
@@ -22,6 +24,9 @@ class LanScreenBanner(QWidget):
         self.service = service
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        if sys.platform == "darwin":
+            # macOS NSPanel 默认 hidesOnDeactivate=YES，切到其他应用后隐私红条会立即消失
+            self.setAttribute(Qt.WA_MacAlwaysShowToolWindow, True)
 
         container = QWidget(self)
         container.setObjectName("lanScreenBannerBox")
@@ -60,6 +65,14 @@ class LanScreenBanner(QWidget):
         layout.addWidget(self.stop_btn)
         self.refresh()
 
+    def _reposition_top_center(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = avail.x() + (avail.width() - self.width()) // 2
+            y = avail.y() + 10
+            self.move(x, y)
+
     def refresh(self) -> None:
         s = settings()
         peer = s.lan_peer_name or s.lan_address or t("lan_remote")
@@ -67,14 +80,11 @@ class LanScreenBanner(QWidget):
         self.label.setText(f"{peer} {t(key)}")
         self.stop_btn.setText(t("lan_stop_screen"))
         self.adjustSize()
+        if self.isVisible():
+            self._reposition_top_center()
 
     def show_top_center(self) -> None:
         self.refresh()
-        screen = QApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            x = avail.x() + (avail.width() - self.width()) // 2
-            y = avail.y() + 10
-            self.move(x, y)
+        self._reposition_top_center()
         self.show()
         self.raise_()

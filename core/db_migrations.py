@@ -69,7 +69,10 @@ class DatabaseMigrator:
     def get_applied_versions(self) -> set:
         cur = self.conn.cursor()
         cur.execute("SELECT version FROM schema_migrations")
-        return {row[0] for row in cur.fetchall()}
+        return {
+            row["version"] if isinstance(row, dict) else row[0]
+            for row in cur.fetchall()
+        }
 
     def discover_pending(self) -> list:
         if not self.migrations_dir.exists():

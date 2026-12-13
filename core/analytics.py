@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -68,17 +69,25 @@ class _LocalAnalytics:
         path = self._resolve_path()
         if not path:
             return
+        tmp = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp")
+            tmp = path.with_name(f".analytics-{os.getpid()}-{os.urandom(6).hex()}.tmp")
             with tmp.open("w", encoding="utf-8") as f:
                 json.dump(self._data, f, ensure_ascii=False, indent=2)
             tmp.replace(path)
         except Exception as exc:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             logger.debug(f"analytics 保存失败: {exc}")
 
     def mark_first(self, event: str) -> bool:
         """记录首次发生时间戳，已记录则无锁早退。返回是否本次新写入。"""
+        if event not in _KNOWN_EVENTS:
+            return False
         if event in self._marked:
             return False
         try:

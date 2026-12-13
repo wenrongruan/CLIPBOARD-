@@ -543,6 +543,9 @@ class ClipboardApp:
         else:
             self.entitlement_service.set_cloud_api(self.cloud_api)
 
+        if getattr(self, "cloud_sync_service", None) is not None:
+            self.cloud_sync_service._entitlement_service = self.entitlement_service
+
         if getattr(self, "file_repository", None) is None:
             from core.file_repository import CloudFileRepository
             self.file_repository = CloudFileRepository(
@@ -580,10 +583,24 @@ class ClipboardApp:
         每一步，AppContext._instance 在第一次清理后被置 None，再次 current() 会 raise。
         """
         try:
+            if getattr(self, "hotkey_listener", None):
+                self.hotkey_listener.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "screenshot_hotkey_listener", None):
+                self.screenshot_hotkey_listener.stop()
+        except Exception:
+            pass
+        try:
             if AppContext._instance is not None:
                 AppContext._instance.shutdown()
         except Exception:
             logger.debug("AppContext shutdown 兜底失败", exc_info=True)
+        try:
+            flush_settings()
+        except Exception:
+            pass
 
     def _atexit_persist_cloud_cursor(self):
         """进程退出兜底：持久化云端同步游标。"""
@@ -664,9 +681,11 @@ class ClipboardApp:
         """若凭据存储降级到非 keyring 后端，登记健康状态。"""
         try:
             from utils import secure_store
-            if not secure_store.is_degraded():
+            if not secure_store.is_degraded() and secure_store.can_use_keyring():
                 return
             backend = secure_store.get_active_backend()
+            if backend == "unknown":
+                backend = "无系统密钥环"
             self._record_health_issue(
                 "secure_store",
                 "warning",
@@ -821,6 +840,8 @@ class ClipboardApp:
 
     def _check_hotkey_listener_alive(self):
         """macOS: 3 秒后检查热键监听是否真正在运行"""
+        if not IS_MACOS:
+            return
         listener = getattr(self, "hotkey_listener", None)
         if listener is None:
             return
@@ -1109,11 +1130,17 @@ class ClipboardApp:
         image_executor = getattr(self.clipboard_monitor, "_image_executor", None)
         if image_executor is not None:
             self._shutdown_executors.append(image_executor)
-        from ui.cloud_login_widget import _executor as login_executor
-        self._shutdown_executors.append(login_executor)
+        # 仅在已导入时才关闭 cloud_login_widget 的线程池，避免退出阶段反向导入新建线程池
+        login_mod = sys.modules.get("ui.cloud_login_widget")
+        login_executor = getattr(login_mod, "_executor", None) if login_mod is not None else None
+        if login_executor is not None:
+            self._shutdown_executors.append(login_executor)
         self._shutdown_executors = list(dict.fromkeys(self._shutdown_executors))
         for executor in self._shutdown_executors:
             executor.shutdown(wait=False, cancel_futures=True)
+        screenshot_service = getattr(self, "screenshot_service", None)
+        if screenshot_service is not None and hasattr(screenshot_service, "cancel"):
+            screenshot_service.cancel()
         self.clipboard_monitor.stop()
         self.sync_service.stop()
         if self.cloud_sync_service:
@@ -1128,7 +1155,8 @@ class ClipboardApp:
 
     def _drain_quit(self):
         from ui.thread_utils import _ACTIVE_THREADS
-        file_page = getattr(self.main_window, "file_list_widget", None)
+        main_win = getattr(self, "main_window", None)
+        file_page = getattr(main_win, "file_list_widget", None) if main_win is not None else None
         ready = file_page is None or file_page.stop_imports(timeout_ms=0)
         for thread in list(self._shutdown_qthreads) + list(_ACTIVE_THREADS):
             try:
@@ -1136,7 +1164,8 @@ class ClipboardApp:
             except RuntimeError:
                 pass
         for executor in self._shutdown_executors:
-            ready = not any(thread.is_alive() for thread in executor._threads) and ready
+            threads_snapshot = list(getattr(executor, "_threads", ()) or ())
+            ready = not any(thread.is_alive() for thread in threads_snapshot) and ready
         entitlement = getattr(self, "entitlement_service", None)
         for service in self._shutdown_entitlements + ([entitlement] if entitlement is not None else []):
             for thread in service.active_refresh_threads():
@@ -1144,23 +1173,27 @@ class ClipboardApp:
         screenshot_service = getattr(self, "screenshot_service", None)
         if screenshot_service is not None:
             ready = not screenshot_service.is_busy() and ready
-        if not ready:
-            if not self._quit_wait_warned and time.monotonic() - self._quit_started_at > 3:
+        elapsed = time.monotonic() - self._quit_started_at
+        if not ready and elapsed < 10.0:
+            if not self._quit_wait_warned and elapsed > 3:
                 self._quit_wait_warned = True
                 logger.warning("正在等待后台任务安全结束，暂缓关闭数据库")
             return
+        if not ready:
+            logger.warning("退出等待超过 10 秒，强制执行最终收尾退出")
         self._quit_drain_timer.stop()
-        if getattr(self, "plugin_manager", None) is not None:
-            self.plugin_manager.unload_all()
-        flush_settings()
         ctx = getattr(self, "ctx", None)
         if ctx is not None:
             ctx.shutdown()
         else:
+            if getattr(self, "plugin_manager", None) is not None:
+                self.plugin_manager.unload_all()
             from core.cloud_api import reset_cloud_client
             reset_cloud_client()
             self.db_manager.close()
-        self.tray_icon.hide()
+        flush_settings()
+        if getattr(self, "tray_icon", None) is not None:
+            self.tray_icon.hide()
         self.app.complete_quit()
 
     def run(self) -> int:

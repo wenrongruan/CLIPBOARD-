@@ -18,6 +18,8 @@ import json
 import logging
 import os
 import platform
+import plistlib
+import secrets
 import stat
 import subprocess
 import threading
@@ -26,7 +28,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -103,6 +105,14 @@ class CreditCheckResult:
         return self.ok
 
 
+def quote_path_segment(value: object, name: str = "id") -> str:
+    """安全编码单个 URL 路径段，拒绝空值与路径穿越字符。"""
+    text = str(value).strip() if value is not None else ""
+    if not text or text in (".", "..") or any(ch in text for ch in ("/", "\\", "?", "#", "\r", "\n", "\x00")):
+        raise CloudAPIError(f"非法的路径参数 {name}", 400)
+    return quote(text, safe="")
+
+
 class HttpClient:
     """HTTP 底盘：base_url + httpx.Client + token 状态 + 统一 _request。"""
 
@@ -140,6 +150,12 @@ class HttpClient:
         self._base_url = base_url.rstrip("/")
         self._access_token: Optional[str] = None
         self._refresh_token_str: Optional[str] = None
+        self._user_id: Optional[str] = None
+        # 会话代次号：每次 set_tokens / clear_local_session 递增，用于阻止在途
+        # refresh_token 响应在登出或切号后复活旧会话。
+        self._auth_generation: int = 0
+        # 状态锁：保护 token / _user_id / _auth_generation 的快速内存读写，避免登出被慢刷新阻塞。
+        self._state_lock = threading.Lock()
         # 刷新串行化：服务端 refresh token 单次使用（用完即焚），多个后台线程
         # 共用本 HttpClient，access token 到期时会集体撞 401 并发刷新。无锁时第二个
         # 线程拿已被消费的旧 token 撞 401 会误清登录态 → 用户"自动掉线"。
@@ -154,12 +170,39 @@ class HttpClient:
         """
         return self._base_url
 
+    @property
+    def user_id(self) -> str:
+        """当前登录用户的稳定标识（优先服务端 user_id，回落归一化邮箱）。"""
+        if self._user_id:
+            return self._user_id
+        if self._access_token:
+            email = (settings().cloud_user_email or "").strip().casefold()
+            if email:
+                return email
+        return ""
+
     # ========== Token 管理 ==========
 
     def set_tokens(self, access_token: str, refresh_token: str):
         """从外部设置 tokens（如从配置文件加载）"""
-        self._access_token = access_token if access_token else None
-        self._refresh_token_str = refresh_token if refresh_token else None
+        with self._state_lock:
+            self._auth_generation += 1
+            self._access_token = access_token if access_token else None
+            self._refresh_token_str = refresh_token if refresh_token else None
+            if not self._access_token:
+                self._user_id = None
+
+    def clear_local_session(self):
+        """无条件清除本地内存与持久化登录态（供 logout 及强制本地登出使用）。"""
+        with self._state_lock:
+            self._auth_generation += 1
+            self._access_token = None
+            self._refresh_token_str = None
+            self._user_id = None
+            set_cloud_access_token("")
+            set_cloud_refresh_token("")
+            update_settings(cloud_user_email="")
+            self._update_auth_json("", "")
 
     def get_tokens(self) -> tuple:
         """返回 (access_token, refresh_token)"""
@@ -209,7 +252,7 @@ class HttpClient:
                     return
             auth_dir.mkdir(parents=True, exist_ok=True)
             auth_file = auth_dir / "auth.json"
-            tmp_file = auth_dir / "auth.json.tmp"
+            tmp_file = auth_dir / f"auth.json.{os.getpid()}.{secrets.token_hex(4)}.tmp"
             data = {
                 "api_base_url": self._base_url,
                 "access_token": access_token,
@@ -221,12 +264,19 @@ class HttpClient:
             if platform.system() != "Windows":
                 flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
                 fd = os.open(str(tmp_file), flags, 0o600)
+                file_obj = None
                 try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    file_obj = os.fdopen(fd, "w", encoding="utf-8")
+                    with file_obj as f:
                         f.write(serialized)
                 except Exception:
+                    if file_obj is None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
                     try:
-                        os.close(fd)
+                        tmp_file.unlink(missing_ok=True)
                     except OSError:
                         pass
                     raise
@@ -280,9 +330,12 @@ class HttpClient:
         except Exception as e:
             logger.debug(f"NSURL 方式排除备份失败，尝试 xattr 兜底: {e}")
             try:
+                plist_hex = plistlib.dumps(
+                    "com.apple.backupd", fmt=plistlib.FMT_BINARY
+                ).hex()
                 subprocess.run(
                     ["xattr", "-wx", "com.apple.metadata:com_apple_backup_excludeItem",
-                     "62706c6973743030093103090a", str(path)],
+                     plist_hex, str(path)],
                     check=False, capture_output=True, timeout=2,
                 )
             except Exception as e2:
@@ -328,7 +381,12 @@ class HttpClient:
         access = data.get("token") or data.get("access_token", "")
         refresh = data.get("refresh_token", "")
         if access and refresh:
-            self._save_tokens(access, refresh)
+            user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
+            uid = data.get("user_id") or user_obj.get("id") or (email or "").strip().casefold()
+            with self._refresh_lock:
+                self._auth_generation += 1
+                self._user_id = str(uid) if uid else None
+                self._save_tokens(access, refresh)
             update_settings(cloud_user_email=email)
         else:
             logger.warning(f"认证响应中缺少 token: access={bool(access)}, refresh={bool(refresh)}")
@@ -336,15 +394,15 @@ class HttpClient:
 
     # ========== 统一请求方法 ==========
 
-    # 401 重试白名单：token 临界过期时 refresh 后重发是安全的幂等/低风险操作。
-    # Why 只对 GET 放行：POST/PATCH/DELETE 重发会产生副作用 —— /ai/generate 会
-    # 重复创建任务（重复扣积分），/files/upload 会重复预扣配额。这类请求宁可
-    # 让调用方收到 401 由用户重试，也不能默默重放。
-    _401_RETRY_METHODS = frozenset({"GET", "HEAD"})
+    # 401 自动刷新重试：服务端 JWT 认证中间件在业务执行前即返回 401，
+    # 因此除 /api/v1/auth/* 外，刷新 token 后重放一次安全且避免写接口在 token 临界过期时直接失败。
+    _401_RETRY_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 
     @classmethod
     def _should_retry_on_401(cls, method: str, path: str) -> bool:
         if (method or "").upper() not in cls._401_RETRY_METHODS:
+            return False
+        if (path or "").startswith("/api/v1/auth/"):
             return False
         return True
 
@@ -366,9 +424,10 @@ class HttpClient:
         if auth_required:
             self._ensure_auth()
 
-        headers = kwargs.pop("headers", {})
-        if auth_required and self._access_token:
-            headers["Authorization"] = f"Bearer {self._access_token}"
+        headers = dict(kwargs.pop("headers", {}) or {})
+        sent_token = self._access_token if auth_required else None
+        if auth_required and sent_token:
+            headers["Authorization"] = f"Bearer {sent_token}"
 
         try:
             response = self._client.request(method, path, headers=headers, **kwargs)
@@ -381,7 +440,7 @@ class HttpClient:
 
         # 401 自动刷新 token 重试
         if response.status_code == 401 and auth_required and self._refresh_token_str and self._should_retry_on_401(method, path):
-            if self.refresh_token():
+            if self.refresh_token(expected_token=sent_token):
                 headers["Authorization"] = f"Bearer {self._access_token}"
                 try:
                     response = self._client.request(method, path, headers=headers, **kwargs)
@@ -420,7 +479,7 @@ class HttpClient:
         if not self._access_token:
             raise CloudAPIError("未登录，请先登录云端账户", 401)
 
-    def refresh_token(self) -> bool:
+    def refresh_token(self, expected_token: Optional[str] = None) -> bool:
         """使用 refresh_token 刷新 access_token，成功返回 True。
         仅在服务端明确返回 401/403 时才清除本地 token；网络错误保留 token 以便下次重试。
 
@@ -435,12 +494,15 @@ class HttpClient:
         if not self._refresh_token_str:
             return False
 
-        # 锁前快照当前 access_token：用于在拿到锁后判断"是否已被别的线程刷新过"。
-        access_before = self._access_token
+        # 优先使用调用方发请求时实际携带的 token，避免错峰 401 重复消费单次 refresh token。
+        access_before = expected_token if expected_token is not None else self._access_token
+        gen_before = self._auth_generation
 
         with self._refresh_lock:
-            # 双重检查：等锁期间若 access_token 已被其他线程换新，说明刷新已成功，
-            # 直接复用，不重复消费旧 refresh token。
+            # 双重检查：若期间发生登出/切号，立即放弃，防止复活旧会话。
+            if self._auth_generation != gen_before:
+                return bool(self._access_token and self._access_token != access_before)
+            # 若等锁期间 access_token 已被其他线程换新，直接复用。
             if self._access_token and self._access_token != access_before:
                 return True
 
@@ -458,39 +520,51 @@ class HttpClient:
                 logger.warning(f"Token 刷新网络失败（保留本地 token 待下次重试）: {e}")
                 return False
 
-            return self._apply_refresh_response(response)
+            return self._apply_refresh_response(response, expected_generation=gen_before)
 
-    def _apply_refresh_response(self, response: httpx.Response) -> bool:
-        """处理 /auth/refresh 响应：200 保存新 token；401/403 清登录态。调用方持有 _refresh_lock。"""
-
-        if response.status_code == 200:
-            try:
-                data = response.json()
-            except ValueError as e:
-                logger.warning(f"Token 刷新响应解析失败: {e}")
+    def _apply_refresh_response(
+        self, response: httpx.Response, *, expected_generation: Optional[int] = None,
+    ) -> bool:
+        """处理 /auth/refresh 响应：200 保存新 token；401/403 清登录态。"""
+        with self._state_lock:
+            if expected_generation is not None and self._auth_generation != expected_generation:
+                logger.info("Token 刷新期间会话已变更，丢弃旧刷新结果")
                 return False
-            self._save_tokens(
-                data.get("token") or data.get("access_token", self._access_token),
-                data.get("refresh_token", self._refresh_token_str),
-            )
-            logger.info("Token 刷新成功")
-            return True
 
-        logger.warning(f"Token 刷新失败: {response.status_code}")
-        if response.status_code in (401, 403):
-            # refresh_token 已过期/失效，清除本地登录态使 UI 反映真实状态
-            self._access_token = None
-            self._refresh_token_str = None
-            set_cloud_access_token("")
-            set_cloud_refresh_token("")
-            self._update_auth_json("", "")
-            logger.info("Refresh token 已过期，已清除本地登录态")
-        return False
+            if response.status_code == 200:
+                try:
+                    data = response.json()
+                except ValueError as e:
+                    logger.warning(f"Token 刷新响应解析失败: {e}")
+                    return False
+                new_access = data.get("token") or data.get("access_token") or self._access_token
+                new_refresh = data.get("refresh_token") or self._refresh_token_str
+                if not new_access:
+                    logger.warning("Token 刷新响应缺少有效 access_token")
+                    return False
+                self._save_tokens(new_access, new_refresh or "")
+                logger.info("Token 刷新成功")
+                return True
+
+            logger.warning(f"Token 刷新失败: {response.status_code}")
+            if response.status_code in (401, 403):
+                # refresh_token 已过期/失效，清除本地登录态使 UI 反映真实状态
+                self._auth_generation += 1
+                self._access_token = None
+                self._refresh_token_str = None
+                self._user_id = None
+                set_cloud_access_token("")
+                set_cloud_refresh_token("")
+                self._update_auth_json("", "")
+                logger.info("Refresh token 已过期，已清除本地登录态")
+            return False
 
     # ========== 存储 URL 校验 ==========
 
-    def _validate_storage_url(self, url: str, domains: set) -> bool:
-        """校验 presigned URL 的 scheme 与域名；与 get_image_url 一致但可自定义白名单。
+    def _validate_storage_url(
+        self, url: str, domains: set, *, allow_api_host: bool = True,
+    ) -> bool:
+        """校验 presigned URL 的 scheme、端口、userinfo 与域名；与 get_image_url 一致但可自定义白名单。
 
         Why 只放行 https：presigned URL 的查询串里带签名与 AccessKeyId，明文 http
         等于把"有效期内的任意读写权限"交给链路上的任何人。本地自测如需 http，
@@ -505,11 +579,24 @@ class HttpClient:
                 f"不安全的存储 URL scheme: {scheme or '<empty>'} (host={parsed.hostname})"
             )
             return False
-        host = (parsed.hostname or "").lower()
+        if parsed.username or parsed.password:
+            logger.warning("拒绝含 userinfo 的存储 URL (host=%s)", parsed.hostname)
+            return False
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        if port is not None and not insecure_ok and port != 443:
+            logger.warning("拒绝非 443 端口的存储 URL (host=%s port=%s)", parsed.hostname, port)
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
         if not host:
             return False
-        api_host = (urlparse(self._base_url).hostname or "").lower()
-        allowed = domains | {api_host}
+        allowed = {d.lower().rstrip(".") for d in domains if d}
+        if allow_api_host:
+            api_host = (urlparse(self._base_url).hostname or "").lower().rstrip(".")
+            if api_host:
+                allowed.add(api_host)
         return any(host == d or host.endswith(f".{d}") for d in allowed)
 
     def close(self):

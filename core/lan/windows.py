@@ -87,10 +87,20 @@ class Windows:
 
     def stop(self):
         for handle in self.hooks:
-            user.UnhookWindowsHookEx(handle)
+            try:
+                user.UnhookWindowsHookEx(handle)
+            except Exception:
+                pass
         self.hooks.clear()
         if self.pinned:
-            self.unpin(self.position())
+            try:
+                self.unpin(self.position())
+            except Exception:
+                self.pinned = False
+                try:
+                    user.ShowCursor(True)
+                except Exception:
+                    pass
 
     def _callback(self, code, msg, addr):
         try:

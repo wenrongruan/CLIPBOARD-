@@ -32,9 +32,19 @@ class StorageUrlValidator {
       return false;
     }
     if (uri.scheme.toLowerCase() != 'https') return false;
-    final host = uri.host.toLowerCase();
+    if (uri.userInfo.isNotEmpty) return false;
+    if (uri.hasPort && uri.port != 443) return false;
+    var host = uri.host.toLowerCase();
+    while (host.endsWith('.')) {
+      host = host.substring(0, host.length - 1);
+    }
     if (host.isEmpty) return false;
-    final allowed = {...domains, apiHost.toLowerCase()};
+    final normalizedApi = apiHost.toLowerCase().replaceAll(RegExp(r'\.+$'), '');
+    final allowed = <String>{
+      for (final d in domains)
+        if (d.isNotEmpty) d.toLowerCase().replaceAll(RegExp(r'\.+$'), ''),
+      if (normalizedApi.isNotEmpty) normalizedApi,
+    };
     return allowed.any((d) => host == d || host.endsWith('.$d'));
   }
 }

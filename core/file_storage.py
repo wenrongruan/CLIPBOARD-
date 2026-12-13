@@ -292,7 +292,13 @@ def materialize_for_open(local_path: str, display_name: str) -> str:
     if raw_name in ("", ".", ".."):
         raw_name = "file"
     safe_name = raw_name
-    sha_stem = Path(local_path).stem or "item"
+    raw_stem = Path(local_path).stem or "item"
+    if _SHA256_RE.fullmatch(raw_stem):
+        sha_stem = raw_stem.lower()
+    else:
+        sha_stem = re.sub(r"[^0-9A-Za-z._-]", "_", raw_stem)
+        if sha_stem in ("", ".", ".."):
+            sha_stem = "item"
     root = Path(get_files_local_dir()) / "open_view" / sha_stem
     root.mkdir(parents=True, exist_ok=True)
     dst = root / safe_name
@@ -308,7 +314,7 @@ def materialize_for_open(local_path: str, display_name: str) -> str:
 def remove_from_container(sha: str, local_path: str | None = None) -> None:
     try:
         target = sandbox_path_for(sha)
-        if local_path is not None and (not local_path or Path(local_path) != target):
+        if local_path is not None and (not local_path or Path(local_path).resolve() != target.resolve()):
             return
         try:
             target.unlink()

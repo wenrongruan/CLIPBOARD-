@@ -22,22 +22,23 @@
 #       "3rd Party Mac Developer Installer: <名字> (<TEAM_ID>)"
 # =============================================================================
 
-set -e  # 任何命令失败立即退出
+set -euo pipefail  # 任何命令失败、未定义变量或管道失败立即退出
 
-# ─── 请修改以下变量 ────────────────────────────────────────────────────────────
-TEAM_ID="N9B2B6LN88"
-APPLE_ID="rwr@qq.com"            # Apple ID
-# App 专用密码：从环境变量读取，避免明文落仓库。未设置时跳过 notarytool/altool 步骤。
-# 用法: APPLE_APP_PASSWORD="xxxx-xxxx-xxxx-xxxx" ./build_appstore.sh
-APP_PASSWORD="${APPLE_APP_PASSWORD:-}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# 支持从本地被 .gitignore 忽略的 .env.release 加载签名标识，避免把个人凭据写入仓库
+if [ -f "$SCRIPT_DIR/.env.release" ]; then
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/.env.release"
+fi
+
+# ─── 签名配置（通过环境变量或 .env.release 提供） ───────────────────────────────
+TEAM_ID="${TEAM_ID:-YOUR_TEAM_ID}"
 # ──────────────────────────────────────────────────────────────────────────────
 
 APP_NAME="共享剪贴板"
-BUNDLE_ID="com.wenrongruan.sharedclipboard"
-# Pin the currently active identities: this account has duplicate same-name
-# certificates, and the app identity must match the embedded provisioning profile.
-APP_SIGN_CERT="${APP_SIGN_CERT:-BF57D332309E8E01D4A50F4BBB2631EE54DA7CE0}"
-PKG_SIGN_CERT="${PKG_SIGN_CERT:-148E3A8B99D188D5A7CE6D6E0BF9612F63ED8B12}"
+BUNDLE_ID="${BUNDLE_ID:-com.wenrongruan.sharedclipboard}"
+APP_SIGN_CERT="${APP_SIGN_CERT:-3rd Party Mac Developer Application: (${TEAM_ID})}"
+PKG_SIGN_CERT="${PKG_SIGN_CERT:-3rd Party Mac Developer Installer: (${TEAM_ID})}"
 
 APP_BUNDLE="dist/${APP_NAME}.app"
 PKG_OUTPUT="SharedClipboard_appstore.pkg"
@@ -49,9 +50,6 @@ VENV_DIR=".venv_appstore"
 # pip install --platform macosx_11_0_universal2 --only-binary=:all: 获取 fat wheels。
 TARGET_ARCH="${TARGET_ARCH:-universal2}"
 
-# 版本号从 config.py 动态读取（避免与源码脱节）
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VER=$(cd "$SCRIPT_DIR" && python3 -c "from config import APP_VERSION; print(APP_VERSION)" 2>/dev/null || echo "0.0.0")
 # Build 号优先读环境变量 BUILD_NUMBER，否则用时间戳
 BUILD_NUM="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 PROFILE_HELPER="$SCRIPT_DIR/scripts/find_appstore_profile.py"
@@ -73,6 +71,12 @@ PYTHON=$(command -v python3.11 || fail "未找到 python3.11，请从 python.org
 PY_VER=$($PYTHON --version 2>&1)
 echo "Python: $PY_VER"
 
+VER=$(cd "$SCRIPT_DIR" && "$PYTHON" -c "from config import APP_VERSION; print(APP_VERSION)")
+if [ -z "$VER" ] || [ "$VER" = "0.0.0" ]; then
+    fail "无法从 config.py 读取有效的 APP_VERSION（得到: '$VER'）"
+fi
+echo "应用版本: ${VER} (Build ${BUILD_NUM})"
+
 [ "$TEAM_ID" = "YOUR_TEAM_ID" ] && warn "TEAM_ID 未设置，签名步骤将跳过"
 [ -f "$ENTITLEMENTS" ] || fail "找不到 Entitlements.plist"
 [ -f "main.py" ] || fail "请在项目根目录运行此脚本"
@@ -93,7 +97,7 @@ pip install --quiet --upgrade pip
 # 时 CloudTab 导入 httpx 直接崩溃。改成跟随 requirements.txt 后不会再因漏装依赖而崩。
 # 用 -r 读过滤后的文件（而非命令替换），避免平台 marker 里的空格被 word-split 破坏。
 APPSTORE_REQ="$VENV_DIR/requirements.appstore.txt"
-grep -vE '^\s*#|^\s*$|^(pynput|zeroconf|cryptography|av)([^a-zA-Z0-9_-]|$)' "$SCRIPT_DIR/requirements.txt" > "$APPSTORE_REQ"
+grep -vE '^\s*#|^\s*$|^(pynput|zeroconf|cryptography|ifaddr|av)([^a-zA-Z0-9_-]|$)' "$SCRIPT_DIR/requirements.txt" > "$APPSTORE_REQ"
 pip install --quiet -r "$APPSTORE_REQ"
 pip install --quiet pyinstaller
 
@@ -159,21 +163,22 @@ pyinstaller \
     --exclude-module core.lan.identity \
     --exclude-module core.lan.mac \
     --exclude-module core.lan.windows \
+    --exclude-module core.lan.clipboard \
     --exclude-module core.lan.screen \
     --exclude-module core.lan.video \
     --exclude-module ui.lan_screen_window \
     --exclude-module ui.lan_screen_banner \
+    --exclude-module ui.settings.lan_tab \
     --exclude-module av \
+    --exclude-module zeroconf \
+    --exclude-module cryptography \
+    --exclude-module ifaddr \
     --target-arch "$TARGET_ARCH" \
     $ICON_ARG \
     --add-data "icons:icons" \
-    --add-data "core:core" \
-    --add-data "ui:ui" \
-    --add-data "utils:utils" \
     --add-data "sql/migrations:sql/migrations" \
-    --add-data "i18n_strings:i18n_strings" \
     --add-data "${APPSTORE_PLUGINS_DIR}:plugins" \
-    --add-data "i18n.py:." \
+    --collect-submodules keyring \
     --hidden-import "PySide6.QtCore" \
     --hidden-import "PySide6.QtGui" \
     --hidden-import "PySide6.QtWidgets" \
@@ -181,6 +186,8 @@ pyinstaller \
     --hidden-import "pymysql" \
     --hidden-import "httpx" \
     --hidden-import "keyring" \
+    --hidden-import "keyring.backends.macOS" \
+    --hidden-import "core.source_app.macos" \
     --hidden-import "AppKit" \
     --hidden-import "Foundation" \
     --hidden-import "Cocoa" \
@@ -230,8 +237,9 @@ add_or_set_plist_bool() {
 add_or_set_plist_bool "LSUIElement" "true"
 add_or_set_plist_bool "NSHighResolutionCapable" "true"
 add_or_set_plist_bool "NSSupportsAutomaticGraphicsSwitching" "true"
+add_or_set_plist_bool "NSSupportsSuddenTermination" "false"
 add_or_set_plist_bool "NSRequiresAquaSystemAppearance" "false"
-add_or_set_plist_str "NSHumanReadableCopyright" "Copyright © 2024. All rights reserved."
+add_or_set_plist_str "NSHumanReadableCopyright" "Copyright © 2026. All rights reserved."
 add_or_set_plist_str "NSPasteboardUsageDescription" "需要访问剪贴板以记录复制的文本与图片到本地历史，便于跨设备同步与快速重新粘贴。"
 add_or_set_plist_str "NSAccessibilityUsageDescription" "需要辅助功能权限以支持全局粘贴热键。"
 add_or_set_plist_str "NSInputMonitoringUsageDescription" "需要输入监控权限以支持全局热键唤出剪贴板面板。"
@@ -258,9 +266,10 @@ if [ -n "$PROFILE" ] && [ -f "$PROFILE" ]; then
     echo "已嵌入 Provisioning Profile: $PROFILE"
 elif [ -f "${APP_BUNDLE}/Contents/embedded.provisionprofile" ]; then
     echo "embedded.provisionprofile 已存在"
+elif [ "$TEAM_ID" = "YOUR_TEAM_ID" ]; then
+    warn "未找到匹配 ${BUNDLE_ID} 的 macOS App Store provisioning profile（ad-hoc 模式继续）。"
 else
-    warn "未找到匹配 ${BUNDLE_ID} 的 macOS App Store provisioning profile。"
-    warn "可通过 APPSTORE_PROFILE_PATH=/path/to/profile.provisionprofile 显式指定。"
+    fail "正式签名模式下未找到匹配 ${BUNDLE_ID} (Team ${TEAM_ID}) 的有效 macOS App Store provisioning profile；请通过 APPSTORE_PROFILE_PATH 显式指定。"
 fi
 
 # 清除 quarantine 扩展属性（浏览器下载文件会自动带此属性，App Store 不允许）
@@ -294,33 +303,36 @@ else
     # 报 90238 "code failed to satisfy specified code requirement(s)"）。
 
     # (1) 所有 .so / .dylib
-    find "$APP_BUNDLE" -type f \( -name "*.so" -o -name "*.dylib" \) | while read lib; do
-        codesign --force --sign "$APP_SIGN_CERT" --options runtime "$lib" 2>/dev/null || true
+    find "$APP_BUNDLE" -type f \( -name "*.so" -o -name "*.dylib" \) | while read -r lib; do
+        codesign --force --sign "$APP_SIGN_CERT" --options runtime "$lib"
     done
 
     # (2) framework 内部的主可执行（QtCore.framework/Versions/A/QtCore,
     #     Python.framework/Versions/3.11/Python 等）
-    find "$APP_BUNDLE" -type d -name "*.framework" | while read fw; do
+    find "$APP_BUNDLE" -type d -name "*.framework" | while read -r fw; do
         fw_name=$(basename "$fw" .framework)
         for ver in "$fw"/Versions/*/; do
             [ -d "$ver" ] || continue
             [ -L "${ver%/}" ] && continue  # 跳过 Current 符号链接
             exe="${ver}${fw_name}"
-            [ -f "$exe" ] && codesign --force --sign "$APP_SIGN_CERT" \
-                --options runtime "$exe" 2>/dev/null || true
+            if [ -f "$exe" ]; then
+                codesign --force --sign "$APP_SIGN_CERT" --options runtime "$exe"
+            fi
         done
     done
 
     # (3) framework 内嵌的 .app（如 Python.app）
-    find "$APP_BUNDLE/Contents/Frameworks" -type d -name "*.app" 2>/dev/null | sort -r | while read inner_app; do
-        codesign --force --sign "$APP_SIGN_CERT" --options runtime "$inner_app"
-    done
+    if [ -d "$APP_BUNDLE/Contents/Frameworks" ]; then
+        find "$APP_BUNDLE/Contents/Frameworks" -type d -name "*.app" | sort -r | while read -r inner_app; do
+            codesign --force --sign "$APP_SIGN_CERT" --options runtime "$inner_app"
+        done
 
-    # (4) framework bundle 本身（按路径深度从深到浅签）
-    find "$APP_BUNDLE/Contents/Frameworks" -type d -name "*.framework" 2>/dev/null \
-        | awk '{print length, $0}' | sort -rn | cut -d' ' -f2- | while read fw; do
-        codesign --force --sign "$APP_SIGN_CERT" --options runtime "$fw"
-    done
+        # (4) framework bundle 本身（按路径深度从深到浅签）
+        find "$APP_BUNDLE/Contents/Frameworks" -type d -name "*.framework" \
+            | awk '{print length, $0}' | sort -rn | cut -d' ' -f2- | while read -r fw; do
+            codesign --force --sign "$APP_SIGN_CERT" --options runtime "$fw"
+        done
+    fi
 
     # (5) 主 App Bundle（带 Entitlements，会覆盖主可执行的签名）
     codesign --force \

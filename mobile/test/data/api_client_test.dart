@@ -4,7 +4,10 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:mobile/data/api/clipboard_api.dart';
 import 'package:mobile/data/api/cloud_api_error.dart';
+import 'package:mobile/data/api/error_messages.dart';
+import 'package:mobile/data/api/storage_url_validator.dart';
 import 'package:mobile/data/auth/token_store.dart';
 
 import '../support/harness.dart';
@@ -283,6 +286,123 @@ void main() {
       final h = Harness(handler: (r) async => jsonResponse(200, {'ok': true}));
       await h.client.requestJson('GET', '/api/v1/x');
       expect(h.refreshCalls, 0);
+    });
+  });
+
+  group('2026-12-13 审查回归', () {
+    test('错峰 401：前一个请求已完成刷新后，后到达的旧 401 直接复用新令牌不再重复刷新', () async {
+      final slowStarted = Completer<void>();
+      final releaseSlow = Completer<void>();
+      var callIdx = 0;
+
+      final h = Harness(handler: (r) async {
+        if (r.url.path == '/api/v1/auth/refresh') {
+          return jsonResponse(200, {'token': 'new', 'refresh_token': 'r-new'});
+        }
+        if (r.headers['Authorization'] == 'Bearer old') {
+          final current = callIdx++;
+          if (current == 1) {
+            slowStarted.complete();
+            await releaseSlow.future;
+          }
+          return jsonResponse(401, {'error': 'expired'});
+        }
+        return jsonResponse(200, {'ok': true});
+      });
+
+      final f1 = h.client.requestJson('GET', '/api/v1/a');
+      final f2 = h.client.requestJson('GET', '/api/v1/b');
+      await slowStarted.future;
+      expect((await f1)['ok'], true);
+      releaseSlow.complete();
+      expect((await f2)['ok'], true);
+      expect(h.refreshCalls, 1);
+    });
+
+    test('刷新进行中登出：新令牌不会复活并写回存储', () async {
+      final refreshEntered = Completer<void>();
+      final releaseRefresh = Completer<void>();
+
+      final h = Harness(handler: (r) async {
+        if (r.url.path == '/api/v1/auth/refresh') {
+          refreshEntered.complete();
+          await releaseRefresh.future;
+          return jsonResponse(200, {'token': 'zombie', 'refresh_token': 'r-zombie'});
+        }
+        return jsonResponse(401, {'error': 'expired'});
+      });
+
+      final pending = h.client.send('GET', '/api/v1/x');
+      await refreshEntered.future;
+      await h.client.clearTokens();
+      releaseRefresh.complete();
+
+      await expectLater(pending, throwsA(isA<CloudApiError>()));
+      expect(await h.store.read(), isNull);
+    });
+
+    test('冷启动预刷新遇网络错误：保留令牌并抛出网络错误，不触发登出', () async {
+      final expired = fakeJwt(DateTime.utc(2020, 1, 1));
+      final h = Harness(
+        tokens: TokenPair(accessToken: expired, refreshToken: 'r-old'),
+        handler: (r) async {
+          if (r.url.path == '/api/v1/auth/refresh') {
+            throw const SocketException('offline');
+          }
+          throw const SocketException('offline');
+        },
+      );
+      await expectLater(
+        h.client.requestJson('GET', '/api/v1/x'),
+        throwsA(isA<CloudApiError>().having((e) => e.isNetworkError, 'isNetworkError', isTrue)),
+      );
+      expect((await h.store.read())?.refreshToken, 'r-old');
+      expect(h.sessionExpiredCount, 0);
+    });
+
+    test('200 返回非 JSON HTML：decodeJsonObject 抛出 CloudApiError 而不是 FormatException', () async {
+      final h = Harness(handler: (r) async => http.Response('<html>portal</html>', 200));
+      await expectLater(
+        h.client.requestJson('GET', '/api/v1/x'),
+        throwsA(isA<CloudApiError>()),
+      );
+    });
+
+    test('ClipboardApi.listItems 兼容 PDO 字符串数字字段', () async {
+      final h = Harness(handler: (r) async => jsonResponse(200, {
+        'items': [],
+        'total': '45',
+        'page': '2',
+        'per_page': '20',
+      }));
+      final api = ClipboardApi(h.client);
+      final page = await api.listItems(page: 2, perPage: 20);
+      expect(page.total, 45);
+      expect(page.page, 2);
+      expect(page.perPage, 20);
+      expect(page.hasMore, isTrue);
+    });
+
+    test('error_messages 对 402 和未知状态码返回中性中文且不含付费引导', () {
+      const e402 = CloudApiError('Please upgrade subscription', statusCode: 402);
+      final msg402 = describeApiError(e402);
+      expect(msg402, isNot(contains('upgrade')));
+      expect(msg402, isNot(contains('付费')));
+      expect(msg402, isNot(contains('订阅')));
+
+      const e418 = CloudApiError('raw internal stacktrace', statusCode: 418);
+      final msg418 = describeApiError(e418);
+      expect(msg418, isNot(contains('stacktrace')));
+    });
+
+    test('StorageUrlValidator 拒绝空 apiHost、userinfo 与非 443 端口', () {
+      expect(StorageUrlValidator.isAllowed('https://evil.com/a.png', apiHost: ''), isFalse);
+      expect(StorageUrlValidator.isAllowed('https://u:p@www.jlike.com/a.png', apiHost: 'www.jlike.com'), isFalse);
+      expect(StorageUrlValidator.isAllowed('https://www.jlike.com:8443/a.png', apiHost: 'www.jlike.com'), isFalse);
+      expect(
+        StorageUrlValidator.isAllowed('https://bucket.oss-cn-hangzhou.aliyuncs.com/a.png', apiHost: 'www.jlike.com'),
+        isTrue,
+      );
     });
   });
 }

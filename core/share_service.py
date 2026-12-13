@@ -111,7 +111,7 @@ class ShareService:
             self._db.execute_write(
                 conn,
                 sql,
-                (share_id, token, space_id, creator, item_ids_json, expires_at, now),
+                (share_id, token, space_id or "", creator, item_ids_json, expires_at, now),
             )
 
         try:
@@ -128,13 +128,19 @@ class ShareService:
         }
 
     def revoke_share_link(self, share_id: str) -> None:
-        """撤销：云端调用 + 本地删除。云端失败不阻塞本地删除（允许离线清理）。"""
+        """撤销：先撤销云端，成功或服务端已不存在（404）后再删除本地缓存。"""
         api = self._resolve_cloud_api()
         if api is not None:
             try:
                 api.revoke_share_link(share_id)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("云端撤销 share link 失败（本地仍会清理）: %s", exc)
+                status = getattr(exc, "status_code", 0)
+                if status != 404:
+                    logger.warning("云端撤销 share link 失败（保留本地记录以供重试）: %s", exc)
+                    raise
+                logger.info("云端分享链接已不存在 (404)，继续清理本地缓存: %s", share_id)
+        elif not self._allow_local_simulation:
+            raise RuntimeError("请先登录云端账户再撤销分享链接")
 
         def op(conn):
             self._db.execute_write(
@@ -146,6 +152,8 @@ class ShareService:
     def list_my_share_links(self) -> List[dict]:
         """返回当前用户创建的本地缓存 share_links。"""
         creator = self._current_user_id()
+        if not creator and not self._allow_local_simulation:
+            return []
         sql = (
             "SELECT id, token, space_id, creator_user_id, item_ids_json, "
             "expires_at, created_at, access_count "
@@ -197,14 +205,8 @@ class ShareService:
         return api if is_auth else None
 
     def _current_user_id(self) -> str:
-        """尽力获取当前用户 id。拿不到就返回空串（本地模式可接受）。"""
-        api_factory = self._cloud_api_factory
-        if api_factory is None:
-            return ""
-        try:
-            api = api_factory()
-        except Exception:
-            return ""
+        """获取当前已认证用户标识（避免不同账号落入同一空 creator 空间）。"""
+        api = self._resolve_cloud_api()
         if api is None:
             return ""
         for attr in ("user_id", "current_user_id"):
@@ -216,4 +218,11 @@ class ShareService:
                     val = None
             if val:
                 return str(val)
+        try:
+            from config import settings
+            email = (settings().cloud_user_email or "").strip().casefold()
+            if email:
+                return email
+        except Exception:
+            pass
         return ""

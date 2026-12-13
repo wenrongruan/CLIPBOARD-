@@ -401,29 +401,23 @@ class WindowsScreenCapturer:
     def list_displays(self) -> list[DisplayInfo]:
         return _list_displays_windows()
 
-    def _ensure_surface(self, width: int, height: int) -> None:
+    def _ensure_surface(self, screen_dc, width: int, height: int) -> None:
         if self._size == (width, height) and self._mem_dc and self._bitmap:
             return
         self.close()
-        screen_dc = self._user.GetDC(None)
-        if not screen_dc:
-            raise RuntimeError("GetDC failed")
         mem_dc = self._gdi.CreateCompatibleDC(screen_dc)
         if not mem_dc:
-            self._user.ReleaseDC(None, screen_dc)
             raise RuntimeError("CreateCompatibleDC failed")
         bitmap = self._gdi.CreateCompatibleBitmap(screen_dc, width, height)
         if not bitmap:
             self._gdi.DeleteDC(mem_dc)
-            self._user.ReleaseDC(None, screen_dc)
             raise RuntimeError("CreateCompatibleBitmap failed")
         old_obj = self._gdi.SelectObject(mem_dc, bitmap)
-        if not old_obj:
+        # Win32 HGDI_ERROR is (HGDIOBJ)-1 (all bits set)
+        if not old_obj or old_obj in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
             self._gdi.DeleteObject(bitmap)
             self._gdi.DeleteDC(mem_dc)
-            self._user.ReleaseDC(None, screen_dc)
             raise RuntimeError("SelectObject failed")
-        self._screen_dc = screen_dc
         self._mem_dc = mem_dc
         self._bitmap = bitmap
         self._old_obj = old_obj
@@ -439,12 +433,27 @@ class WindowsScreenCapturer:
         if target is None:
             raise RuntimeError("No active display")
         w, h = target.width, target.height
-        self._ensure_surface(w, h)
-        ok = self._gdi.BitBlt(
-            self._mem_dc, 0, 0, w, h,
-            self._screen_dc, target.left, target.top,
-            self.SRCCOPY | self.CAPTUREBLT,
-        )
+        user = getattr(self, "_user", None)
+        if user is not None:
+            screen_dc = user.GetDC(None)
+            if not screen_dc:
+                raise RuntimeError("GetDC failed")
+            try:
+                self._ensure_surface(screen_dc, w, h)
+                ok = self._gdi.BitBlt(
+                    self._mem_dc, 0, 0, w, h,
+                    screen_dc, target.left, target.top,
+                    self.SRCCOPY | self.CAPTUREBLT,
+                )
+            finally:
+                user.ReleaseDC(None, screen_dc)
+        else:
+            self._ensure_surface(w, h)
+            ok = self._gdi.BitBlt(
+                self._mem_dc, 0, 0, w, h,
+                self._screen_dc, target.left, target.top,
+                self.SRCCOPY | self.CAPTUREBLT,
+            )
         if not ok:
             self.close()
             raise RuntimeError("BitBlt failed")

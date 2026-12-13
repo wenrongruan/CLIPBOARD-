@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ..base_database import AbstractDatabaseManager
 from ..models import ClipboardItem
-from ..query_parser import Filter, Op, QuerySpec, parse as parse_query
+from ..query_parser import Filter, Op, QueryParseError, QuerySpec, parse as parse_query
 from .clipboard_dao import ClipboardDAO
 
 logger = logging.getLogger(__name__)
@@ -132,7 +132,13 @@ class ClipboardQuery:
         保留原先的 ``(items, total)`` 返回形状，方便 v3.4 之前的 UI 分页继续工作。
         Wave 3 迁移完毕后可下线。
         """
-        spec = parse_query(keyword or "")
+        try:
+            spec = parse_query(keyword or "")
+        except QueryParseError:
+            # 用户在搜索框实时输入未闭合引号或过滤器中间态（如 `is:` / `print("hi`）时，
+            # 降级为普通字面关键词搜索，避免列表清空报“加载失败”。
+            raw = (keyword or "").strip()
+            spec = QuerySpec(keywords=[raw] if raw else [])
         if starred_only:
             spec.filters.append(Filter(key="is", op=Op.EQ, value="starred"))
         # 旧契约里 page 是 0-based；search() 内部兼容 0/1-based
@@ -364,23 +370,36 @@ class ClipboardQuery:
             params = params + [limit, offset]
         return self._dao._fetchall(conn, sql, tuple(params))
 
-    @staticmethod
+    # ReDoS 防护：限制正则长度、扫描单条文本长度并拒绝常见嵌套量词模式
+    _MAX_REGEX_LEN = 200
+    _MAX_REGEX_TEXT_LEN = 10_000
+    _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*{]")
+
+    @classmethod
     def _apply_regex_filter(
-        items: List[ClipboardItem], patterns: List[str]
+        cls, items: List[ClipboardItem], patterns: List[str]
     ) -> List[ClipboardItem]:
         """Python 层后置正则过滤。模式任一匹配即保留（AND 语义：每个模式都需命中）。"""
         if not patterns:
             return items
-        try:
-            compiled = [re.compile(p) for p in patterns]
-        except re.error as exc:
-            logger.warning("正则编译失败，跳过正则过滤: %s", exc)
-            return items
+        compiled = []
+        for p in patterns:
+            if not p or len(p) > cls._MAX_REGEX_LEN:
+                logger.warning("正则模式过长或为空，已跳过")
+                return []
+            if cls._NESTED_QUANTIFIER_RE.search(p):
+                logger.warning("拒绝存在 ReDoS 风险的嵌套量词正则模式")
+                return []
+            try:
+                compiled.append(re.compile(p))
+            except re.error as exc:
+                logger.warning("正则编译失败，跳过正则过滤: %s", exc)
+                return items
 
         out: List[ClipboardItem] = []
         for it in items:
-            # 只对文本条目做正则匹配；图片没有可搜的文本载荷
-            text = getattr(it, "text_content", None) or it.preview or ""
+            # 只对文本条目做正则匹配；截断超长正文防止主线程回溯冻结
+            text = (getattr(it, "text_content", None) or it.preview or "")[:cls._MAX_REGEX_TEXT_LEN]
             if all(r.search(text) for r in compiled):
                 out.append(it)
         return out
@@ -389,12 +408,8 @@ class ClipboardQuery:
     # v3.4: tag 填充 & 时间轴 & 按 tag 列表
     # ------------------------------------------------------------------
 
-    def _fill_tag_ids(self, items: List[ClipboardItem]) -> None:
-        """给一批 item 回填 tag_ids 字段（批量查询 clipboard_tags）。
-
-        clipboard_tags 表在 v3.4 之前不存在，迁移未执行时要静默跳过，避免
-        在旧库上使 search 直接崩溃。
-        """
+    def _fill_tag_ids(self, items: List[ClipboardItem], conn=None) -> None:
+        """给一批 item 回填 tag_ids 字段（分批查询 clipboard_tags，避免超 SQLite 参数上限与嵌套读事务）。"""
         if not items:
             return
         ids = [it.id for it in items if it.id is not None]
@@ -402,21 +417,25 @@ class ClipboardQuery:
             return
 
         mapping: Dict[int, List[str]] = {}
-        placeholders = ",".join("?" * len(ids))
-        sql = (
-            f"SELECT item_id, tag_id FROM clipboard_tags WHERE item_id IN ({placeholders})"
-        )
+        chunk_size = 500
 
-        def op(conn):
-            try:
-                return self._dao._fetchall(conn, sql, tuple(ids))
-            except Exception as exc:
-                # 迁移未跑或表不存在：记 debug 后返回空
-                logger.debug("读 clipboard_tags 失败（可能未迁移）: %s", exc)
-                return []
+        def _query_on_conn(c):
+            all_rows = []
+            for start in range(0, len(ids), chunk_size):
+                chunk = ids[start:start + chunk_size]
+                placeholders = ",".join("?" * len(chunk))
+                sql = (
+                    f"SELECT item_id, tag_id FROM clipboard_tags WHERE item_id IN ({placeholders})"
+                )
+                try:
+                    all_rows.extend(self._dao._fetchall(c, sql, tuple(chunk)))
+                except Exception as exc:
+                    logger.debug("读 clipboard_tags 失败（可能未迁移）: %s", exc)
+                    return []
+            return all_rows
 
         try:
-            rows = self.db.execute_read(op)
+            rows = _query_on_conn(conn) if conn is not None else self.db.execute_read(_query_on_conn)
         except Exception:
             return
 
@@ -454,22 +473,17 @@ class ClipboardQuery:
         if granularity not in ("hour", "day"):
             raise ValueError(f"granularity 必须是 hour|day，收到 {granularity!r}")
 
-        # 各方言计算 bucket_start_ts（单位：毫秒）。均向下取整到桶边界。
+        # 双方言统一用 UTC 整数时间桶，彻底规避 MySQL PyMySQL '%Y' 格式化冲突与时区偏差
+        bucket_ms = 3_600_000 if granularity == "hour" else 86_400_000
         if self._is_mysql:
-            fmt = "%Y-%m-%d %H:00:00" if granularity == "hour" else "%Y-%m-%d 00:00:00"
-            bucket_expr = (
-                f"UNIX_TIMESTAMP(DATE_FORMAT(FROM_UNIXTIME(created_at/1000), '{fmt}')) * 1000"
-            )
+            bucket_expr = f"FLOOR(created_at / {bucket_ms}) * {bucket_ms}"
         else:
-            fmt = "%Y-%m-%d %H:00:00" if granularity == "hour" else "%Y-%m-%d 00:00:00"
-            bucket_expr = (
-                f"CAST(strftime('%s', strftime('{fmt}', created_at/1000, 'unixepoch')) AS INTEGER) * 1000"
-            )
+            bucket_expr = f"CAST(created_at / {bucket_ms} AS INTEGER) * {bucket_ms}"
 
         where = ["created_at >= ?", "created_at <= ?"]
         params: List = [start_ts, end_ts]
         if space_id is None:
-            where.append("space_id IS NULL")
+            where.append("(space_id IS NULL OR space_id = '')")
         elif space_id != "":
             where.append("space_id = ?")
             params.append(space_id)

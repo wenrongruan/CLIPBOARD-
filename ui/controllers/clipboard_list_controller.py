@@ -254,11 +254,16 @@ class ClipboardListController(QObject):
         该函数每次剪贴板复制都会触发，长时间运行会稳定累积孤儿行对象
         （每行含 4 个按钮 + 3 个标签），还可能残留可见控件。
         """
+        item = list_widget.item(row)
+        if item is None:
+            return
+        widget = list_widget.itemWidget(item)
+        if widget is not None:
+            list_widget.removeItemWidget(item)
+            widget.deleteLater()
         victim = list_widget.takeItem(row)
         if victim is None:
             return
-        # 先把行控件从 item 上摘下来（removeItemWidget 会删除 widget）
-        list_widget.removeItemWidget(victim)
         victim.setData(Qt.UserRole, None)
         del victim
 

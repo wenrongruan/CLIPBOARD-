@@ -88,7 +88,8 @@ class ClipboardBridge:
             self.monitor.apply_lan_clipboard(value, revision)
             self.last = revision()
             if isinstance(value, QImage):
-                return self.clipboard.mimeData().hasImage()
+                mime = self.clipboard.mimeData()
+                return bool(mime is not None and mime.hasImage())
             return self.clipboard.text() == value
         finally:
             self.writing = False

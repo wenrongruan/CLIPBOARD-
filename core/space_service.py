@@ -225,7 +225,15 @@ class SpaceService:
         created = int(space_dict.get("created_at") or _now_ms())
         updated = int(space_dict.get("updated_at") or created)
 
-        # 判断是 INSERT 还是 UPDATE
+        def op_update(conn):
+            self._db.execute_write(
+                conn,
+                "UPDATE spaces SET name = ?, type = ?, owner_user_id = ?, "
+                "created_at = ?, updated_at = ? WHERE id = ?",
+                (name, type_, owner, created, updated, space_id),
+            )
+
+        # 判断是 INSERT 还是 UPDATE；并发写入导致主键冲突时回落为 UPDATE
         existing = self.get_space(space_id)
         if existing is None:
             def op_insert(conn):
@@ -235,15 +243,15 @@ class SpaceService:
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (space_id, name, type_, owner, created, updated),
                 )
-            self._db.execute_with_retry(op_insert)
+            try:
+                self._db.execute_with_retry(op_insert)
+            except Exception as exc:
+                err_lower = str(exc).lower()
+                if "unique" in err_lower or "duplicate" in err_lower or "primary" in err_lower:
+                    self._db.execute_with_retry(op_update)
+                else:
+                    raise
         else:
-            def op_update(conn):
-                self._db.execute_write(
-                    conn,
-                    "UPDATE spaces SET name = ?, type = ?, owner_user_id = ?, "
-                    "created_at = ?, updated_at = ? WHERE id = ?",
-                    (name, type_, owner, created, updated, space_id),
-                )
             self._db.execute_with_retry(op_update)
 
         return Space(

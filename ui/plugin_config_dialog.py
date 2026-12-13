@@ -69,9 +69,12 @@ class PluginConfigDialog(QDialog):
                 theme_style("color:$accent;font-weight:600;background:transparent;border:none;")
             )
             perm_layout.addWidget(title)
+            import html as _html
             for p in self._permissions:
                 label, desc = _format_permission(p)
-                row = QLabel(f"· <b>{label}</b> — {desc}")
+                safe_label = _html.escape(str(label), quote=True)
+                safe_desc = _html.escape(str(desc), quote=True)
+                row = QLabel(f"· <b>{safe_label}</b> — {safe_desc}")
                 row.setTextFormat(Qt.RichText)
                 row.setStyleSheet(theme_style("color:$text;background:transparent;border:none;font-size:11px;"))
                 row.setWordWrap(True)
@@ -101,9 +104,15 @@ class PluginConfigDialog(QDialog):
 
             elif field_type == "number":
                 widget = QSpinBox()
-                widget.setRange(spec.get("min", 0), spec.get("max", 999999))
-                widget.setSingleStep(spec.get("step", 1))
-                widget.setValue(int(value) if value is not None else 0)
+                min_v = int(spec.get("min", 0))
+                max_v = int(spec.get("max", 999999))
+                widget.setRange(min_v, max_v)
+                widget.setSingleStep(int(spec.get("step", 1)))
+                try:
+                    num_val = int(value) if value is not None and str(value).strip() != "" else min_v
+                except (TypeError, ValueError):
+                    num_val = min_v
+                widget.setValue(num_val)
                 self._widgets[key] = widget
                 form.addRow(label_text, widget)
 

@@ -59,17 +59,27 @@ class ApiClient {
 
   TokenPair? _tokens;
   bool _loaded = false;
-  Future<bool>? _refreshInFlight;
+  Future<void>? _loadInFlight;
+  int _tokenEpoch = 0;
+  Future<_RefreshOutcome>? _refreshInFlight;
 
   String get baseUrl => _baseUrl;
   String get apiHost => Uri.parse(_baseUrl).host;
 
   // ========== 令牌状态 ==========
 
-  Future<void> _ensureLoaded() async {
-    if (_loaded) return;
-    _tokens = await _store.read();
-    _loaded = true;
+  Future<void> _ensureLoaded() {
+    if (_loaded) return Future.value();
+    return _loadInFlight ??= _doLoad().whenComplete(() => _loadInFlight = null);
+  }
+
+  Future<void> _doLoad() async {
+    final epoch = _tokenEpoch;
+    final stored = await _store.read();
+    if (epoch == _tokenEpoch) {
+      _tokens = stored;
+      _loaded = true;
+    }
   }
 
   Future<bool> get isAuthenticated async {
@@ -79,12 +89,14 @@ class ApiClient {
 
   /// 登录/注册成功后保存令牌。
   Future<void> setTokens(TokenPair tokens) async {
+    _tokenEpoch++;
     _tokens = tokens;
     _loaded = true;
     await _store.write(tokens);
   }
 
   Future<void> clearTokens() async {
+    _tokenEpoch++;
     _tokens = null;
     _loaded = true;
     await _store.clear();
@@ -104,15 +116,18 @@ class ApiClient {
     bool replayOn401 = false,
   }) async {
     final upper = method.toUpperCase();
+    final isLogout = path == '/api/v1/auth/logout';
     if (authRequired) {
       await _ensureLoaded();
       if ((_tokens?.accessToken ?? '').isEmpty) {
         throw const CloudApiError('未登录，请先登录云端账户', statusCode: 401);
       }
-      // 快过期就先刷新：手机端的入口（分享/磁贴）大多是 POST，等撞了 401 再处理
-      // 就没法重放了，所以不能把空闲 15 分钟后的第一次写操作交给 401 路径。
-      if (_accessTokenExpiringSoon()) {
+      // 快过期就先刷新（登出接口跳过预刷新，避免退出前反向换新 token）。
+      if (!isLogout && _accessTokenExpiringSoon()) {
         await refreshTokens();
+        if ((_tokens?.accessToken ?? '').isEmpty) {
+          throw const CloudApiError('登录已失效，请重新登录', statusCode: 401);
+        }
       }
     }
 
@@ -126,12 +141,17 @@ class ApiClient {
           authRequired: authRequired,
         );
 
+    final sentToken = authRequired ? _tokens?.accessToken : null;
     var response = await dispatch();
 
     final canReplay = upper == 'GET' || upper == 'HEAD' || replayOn401;
-    if (response.statusCode == 401 && authRequired && canReplay) {
-      if (await refreshTokens()) {
+    if (response.statusCode == 401 && authRequired && canReplay && !isLogout) {
+      final outcome = await _refreshTokensOutcome(failedAccessToken: sentToken);
+      if (outcome.refreshed) {
         response = await dispatch();
+      } else if (outcome.transientError != null) {
+        // 刷新遭遇网络故障或 5xx：抛瞬时错误而非旧 401，防止冷启动误清合法 refresh_token。
+        throw outcome.transientError!;
       }
     }
 
@@ -227,30 +247,53 @@ class ApiClient {
 
   static Map<String, dynamic> decodeJsonObject(http.Response response) {
     if (response.bodyBytes.isEmpty) return <String, dynamic>{};
-    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    if (decoded is Map<String, dynamic>) return decoded;
+    try {
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
+      if (decoded is Map<String, dynamic>) return decoded;
+    } on FormatException {
+      // 网关或 Captive Portal 返回非 JSON 200 HTML
+    }
     throw const CloudApiError('服务端响应格式异常');
   }
 
   // ========== 令牌刷新 ==========
 
   /// 刷新令牌，成功返回 true。并发调用共享同一次刷新（单飞）。
-  Future<bool> refreshTokens() {
-    return _refreshInFlight ??=
-        _doRefresh().whenComplete(() => _refreshInFlight = null);
+  Future<bool> refreshTokens({String? failedAccessToken}) async {
+    final outcome = await _refreshTokensOutcome(failedAccessToken: failedAccessToken);
+    return outcome.refreshed;
   }
 
-  Future<bool> _doRefresh() async {
+  Future<_RefreshOutcome> _refreshTokensOutcome({String? failedAccessToken}) {
+    final inflight = _refreshInFlight;
+    if (inflight != null) return inflight;
+    return _refreshInFlight = _doRefresh(failedAccessToken: failedAccessToken)
+        .whenComplete(() => _refreshInFlight = null);
+  }
+
+  Future<_RefreshOutcome> _doRefresh({String? failedAccessToken}) async {
     await _ensureLoaded();
+    final epochBefore = _tokenEpoch;
     final current = _tokens;
-    if (current == null || current.refreshToken.isEmpty) return false;
+    if (current == null || current.refreshToken.isEmpty) {
+      return const _RefreshOutcome.failed();
+    }
+    // 错峰并发 401 双检：若当前内存里的 accessToken 已经不同于触发 401 的旧 token，
+    // 说明其他并发请求已刷新成功，直接复用而不再重复消耗单次 refresh token。
+    if (failedAccessToken != null &&
+        failedAccessToken.isNotEmpty &&
+        current.accessToken.isNotEmpty &&
+        current.accessToken != failedAccessToken) {
+      return const _RefreshOutcome.refreshed();
+    }
 
     // 别的进程（分享扩展/Android 入口）可能已经刷新并写回存储：
     // 此时我们手里的 refresh token 已被服务端作废，再拿去换必然 401。
     final stored = await _store.read();
+    if (_tokenEpoch != epochBefore) return const _RefreshOutcome.failed();
     if (stored != null && stored.refreshToken != current.refreshToken) {
       _tokens = stored;
-      return true;
+      return const _RefreshOutcome.refreshed();
     }
 
     final http.Response response;
@@ -263,37 +306,64 @@ class ApiClient {
         }));
       final streamed = await _http.send(request).timeout(requestTimeout);
       response = await http.Response.fromStream(streamed).timeout(requestTimeout);
+    } on TimeoutException {
+      return const _RefreshOutcome.transient(CloudApiError('请求超时，请检查网络连接'));
+    } on SocketException {
+      return const _RefreshOutcome.transient(CloudApiError('无法连接到云端服务器，请检查网络'));
+    } on http.ClientException catch (e) {
+      return _RefreshOutcome.transient(CloudApiError('网络请求失败: ${e.message}'));
+    } on HandshakeException catch (e) {
+      return _RefreshOutcome.transient(CloudApiError('安全连接失败: ${e.message}'));
     } catch (_) {
-      // 网络层失败：保留本地令牌，下次再试。
-      return false;
+      return const _RefreshOutcome.transient(CloudApiError('网络连接异常，请稍后重试'));
+    }
+
+    // 等待刷新期间若发生登出或切换账号，必须丢弃旧结果，避免登出复活/跨账号覆盖。
+    if (_tokenEpoch != epochBefore) {
+      return const _RefreshOutcome.failed();
     }
 
     if (response.statusCode == 200) {
       try {
         final data = decodeJsonObject(response);
-        final access = (data['token'] ?? data['access_token'] ?? current.accessToken) as String;
-        final refresh = (data['refresh_token'] ?? current.refreshToken) as String;
+        final rawAccess = data['token'] ?? data['access_token'];
+        final rawRefresh = data['refresh_token'];
+        final access = rawAccess is String && rawAccess.isNotEmpty ? rawAccess : null;
+        final refresh = rawRefresh is String && rawRefresh.isNotEmpty
+            ? rawRefresh
+            : current.refreshToken;
+        if (access == null || refresh.isEmpty) {
+          return const _RefreshOutcome.failed();
+        }
         final fresh = TokenPair(accessToken: access, refreshToken: refresh);
+        if (_tokenEpoch != epochBefore) return const _RefreshOutcome.failed();
         _tokens = fresh;
         await _store.write(fresh);
-        return true;
+        return const _RefreshOutcome.refreshed();
       } catch (_) {
-        return false;
+        return const _RefreshOutcome.failed();
       }
     }
 
     if (response.statusCode == 401 || response.statusCode == 403) {
       // 被拒前再读一次存储：可能就在我们发请求的这段时间里，别的进程刚刚换成功了。
       final latest = await _store.read();
+      if (_tokenEpoch != epochBefore) return const _RefreshOutcome.failed();
       if (latest != null && latest.refreshToken != current.refreshToken) {
         _tokens = latest;
-        return true;
+        return const _RefreshOutcome.refreshed();
       }
+      _tokenEpoch++;
       _tokens = null;
       await _store.clear();
       onSessionExpired?.call();
+      return const _RefreshOutcome.failed();
     }
-    return false;
+
+    if (response.statusCode >= 500) {
+      return _RefreshOutcome.transient(_toError(response));
+    }
+    return const _RefreshOutcome.failed();
   }
 
   bool _accessTokenExpiringSoon() {
@@ -330,15 +400,19 @@ class ApiClient {
   }) async {
     if (!StorageUrlValidator.isAllowed(url, apiHost: apiHost)) return null;
     try {
-      final request = http.Request('GET', Uri.parse(url));
+      final request = http.Request('GET', Uri.parse(url))
+        ..followRedirects = false;
       final streamed = await _http.send(request).timeout(const Duration(seconds: 30));
       if (streamed.statusCode != 200) return null;
-      final contentType = streamed.headers['content-type'] ?? '';
+      final cl = streamed.contentLength;
+      if (cl != null && cl > maxBytes) return null;
+      final rawCt = streamed.headers['content-type'] ?? '';
+      final contentType = rawCt.split(';').first.trim().toLowerCase();
       if (!contentType.startsWith('image/') && contentType != 'application/octet-stream') {
         return null;
       }
       final builder = BytesBuilder(copy: false);
-      await for (final chunk in streamed.stream) {
+      await for (final chunk in streamed.stream.timeout(const Duration(seconds: 30))) {
         builder.add(chunk);
         if (builder.length > maxBytes) return null;
       }
@@ -347,10 +421,25 @@ class ApiClient {
       return null;
     } on SocketException {
       return null;
+    } on HandshakeException {
+      return null;
+    } on IOException {
+      return null;
     } on http.ClientException {
       return null;
     }
   }
 
   void close() => _http.close();
+}
+
+class _RefreshOutcome {
+  const _RefreshOutcome._({required this.refreshed, this.transientError});
+  const _RefreshOutcome.refreshed() : this._(refreshed: true);
+  const _RefreshOutcome.failed() : this._(refreshed: false);
+  const _RefreshOutcome.transient(CloudApiError err)
+      : this._(refreshed: false, transientError: err);
+
+  final bool refreshed;
+  final CloudApiError? transientError;
 }

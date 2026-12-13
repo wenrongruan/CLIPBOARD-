@@ -135,6 +135,14 @@ class CloudTab(QWidget):
 
     def _clear_cloud_content(self):
         """移除 _cloud_content_layout 里的全部 widget/spacer，避免登录态切换后残留旧 UI。"""
+        sub = getattr(self, "_subscription_widget", None)
+        if sub is not None and hasattr(sub, "cleanup"):
+            try:
+                sub.cleanup()
+            except Exception:
+                pass
+        self._cloud_login_widget = None
+        self._subscription_widget = None
         layout = self._cloud_content_layout
         while layout.count():
             item = layout.takeAt(0)
@@ -171,10 +179,16 @@ class CloudTab(QWidget):
         widget = SubscriptionWidget(self._cloud_api, before_auth_change=self._before_auth_change)
         self._subscription_widget = widget
         try:
-            widget.logout_completed.connect(self._show_cloud_login_form)
+            widget.logout_completed.connect(self._on_cloud_logout_completed)
         except Exception:
             pass
         self._cloud_content_layout.addWidget(widget)
+
+    def _on_cloud_logout_completed(self):
+        if self._plugin_manager:
+            self._plugin_manager.set_cloud_client(None)
+        self.cloud_api_changed.emit(None)
+        self._show_cloud_login_form()
 
     def _on_cloud_login_success(self, result: dict):
         self._cloud_api = self._cloud_login_widget.cloud_api

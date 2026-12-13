@@ -10,7 +10,7 @@
 ## 工作约定
 
 - 始终使用中文和用户沟通。
-- 只修改本仓库内需要修订的 Markdown 文档，避免碰无关文件。
+- 修改代码或文档时保持变更范围清晰，避免碰无关文件。
 - 不回退其他 agent 或主线程已经做出的改动。
 - 以代码为准，文档只写当前实现，不写推测或过期愿景。
 
@@ -30,6 +30,7 @@
 - 桌面端打包只收录 `sql/migrations/` 下的 SQLite 迁移，`sql/个人.sql` 供自建 MySQL 使用。
 - 团队邀请的字段约定（v3.5）：客户端 `invite_space_member` body 是 `{email, role}`，后端 `space_invitations` 表永远落库；响应有 `status=added` / `status=invite_pending` 两种，都带 `invitation_url`。客户端 UI 展示并复制此链接，不再发邮件。
 - 移动端是 `mobile/` 下的 Flutter 工程（包名 `com.wenrongruan.sharedclipboard.mobile`），只对接剪贴板/账号/设备接口，v1 不含任何付费/购买入口与相关文案。服务端 refresh token 单次使用，iOS 分享扩展与 Android 入口是独立进程，刷新令牌前后都要重读共享存储，否则会把主 App 踢下线（见 `mobile/lib/data/api/api_client.dart`）。
+- 局域网共享与远程桌面（Windows / macOS 独立版，App Store 构建裁剪）位于 `core/lan/` + `ui/lan_screen_window.py` + `ui/lan_screen_banner.py` + `ui/settings/lan_tab.py`，使用双 TLS 1.3 连接（配对后双向证书校验）与 H.264（PyAV）视频流。
 - 内容哈希 `sha256(utf8).hexdigest()[:32]` 是桌面端与移动端的去重契约，对照数据见 `mobile/test/fixtures/hash_vectors.json`，由 `scripts/gen_hash_vectors.py` 生成。
 
 ## 文档维护优先级

@@ -29,6 +29,8 @@ class HistoryController extends ChangeNotifier {
   int _page = 0;
   String _query = '';
   String? _error;
+  String? _loadMoreError;
+  final Set<int> _starringIds = {};
   bool _disposed = false;
 
   /// 每次发起「重新加载」就自增。晚到的旧响应对不上当前代数就丢弃，
@@ -42,6 +44,7 @@ class HistoryController extends ChangeNotifier {
   bool get hasMore => _hasMore;
   String get query => _query;
   String? get error => _error;
+  String? get loadMoreError => _loadMoreError;
   bool get isSearching => _query.isNotEmpty;
 
   /// 下拉刷新 / 首次加载：从第一页重来。
@@ -50,6 +53,7 @@ class HistoryController extends ChangeNotifier {
     _loading = true;
     _loadingMore = false;
     _error = null;
+    _loadMoreError = null;
     _safeNotify();
     try {
       final page = await api.listItems(page: 1, perPage: pageSize, search: _query);
@@ -72,6 +76,7 @@ class HistoryController extends ChangeNotifier {
     if (_loading || _loadingMore || !_hasMore) return;
     final generation = _generation;
     _loadingMore = true;
+    _loadMoreError = null;
     _safeNotify();
     try {
       final page = await api.listItems(page: _page + 1, perPage: pageSize, search: _query);
@@ -79,11 +84,13 @@ class HistoryController extends ChangeNotifier {
       // 翻页期间若有新条目插入，相邻两页会出现重复 id，按 id 去重。
       final seen = {for (final i in _items) i.id};
       _items = [..._items, ...page.items.where((i) => seen.add(i.id))];
-      _page = page.page;
-      _hasMore = page.hasMore;
+      final advanced = page.page > _page;
+      _page = advanced ? page.page : _page + 1;
+      _hasMore = advanced && page.items.isNotEmpty && page.hasMore;
     } on CloudApiError catch (e) {
       if (generation != _generation) return;
-      _error = describeApiError(e);
+      _loadMoreError = describeApiError(e);
+      _error = _loadMoreError;
     } finally {
       if (generation == _generation) {
         _loadingMore = false;
@@ -97,36 +104,39 @@ class HistoryController extends ChangeNotifier {
     final q = value.trim();
     if (q == _query) return;
     _query = q;
-    // 两件事缺一不可，否则防抖等待期间会把两次搜索的结果拼在一起：
-    // 1) 让所有在途请求作废（旧搜索词的响应晚到也不能写进列表）；
-    // 2) 关掉翻页——列表此刻仍是旧搜索词的结果，用户若恰好滚到底触发 loadMore，
-    //    会拿旧页码配新搜索词发出一个"有效"请求并追加到旧列表后面。
-    //    等防抖后的 refresh() 成功，hasMore 会被重新设置。
     _generation++;
     _loadingMore = false;
     _hasMore = false;
+    _loadMoreError = null;
     _debounce?.cancel();
     if (q.isEmpty) {
       refresh();
       return;
     }
+    _safeNotify();
     _debounce = Timer(searchDebounce, refresh);
   }
 
   /// 收藏/取消收藏。服务端是「切换」语义，所以失败时必须回滚本地状态，
   /// 否则界面和服务端会相反。返回 null 表示成功，否则为中文错误提示。
   Future<String?> toggleStar(CloudItem item) async {
+    if (_starringIds.contains(item.id)) return null;
     final index = _items.indexWhere((i) => i.id == item.id);
     if (index < 0) return null;
-    final original = _items[index];
-    _replaceAt(index, _copyWith(original, isStarred: !original.isStarred));
+    _starringIds.add(item.id);
+    final originalStar = _items[index].isStarred;
+    _replaceAt(index, _copyWith(_items[index], isStarred: !originalStar));
     try {
       await api.toggleStar(item.id);
       return null;
     } on CloudApiError catch (e) {
       final now = _items.indexWhere((i) => i.id == item.id);
-      if (now >= 0) _replaceAt(now, original);
+      if (now >= 0) {
+        _replaceAt(now, _copyWith(_items[now], isStarred: originalStar));
+      }
       return describeApiError(e);
+    } finally {
+      _starringIds.remove(item.id);
     }
   }
 

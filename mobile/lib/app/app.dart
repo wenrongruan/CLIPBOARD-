@@ -110,13 +110,28 @@ class _RootState extends State<_Root> {
   @override
   void initState() {
     super.initState();
+    widget.services.session.addListener(_onSessionChanged);
     widget.services.session.start();
   }
 
   @override
   void dispose() {
+    widget.services.session.removeListener(_onSessionChanged);
     _history?.dispose();
     super.dispose();
+  }
+
+  void _onSessionChanged() {
+    if (widget.services.session.status == SessionStatus.signedOut) {
+      final stale = _history;
+      _history = null;
+      if (stale != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => stale.dispose());
+      }
+      if (mounted) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+    }
   }
 
   void _openDevices() {
@@ -135,13 +150,6 @@ class _RootState extends State<_Root> {
           case SessionStatus.starting:
             return const Scaffold(body: Center(child: CircularProgressIndicator()));
           case SessionStatus.signedOut:
-            // 退出登录后丢弃上一个账号的列表，避免串号。
-            // 等这一帧结束再销毁：此刻旧的历史页还挂在树上监听着它。
-            final stale = _history;
-            _history = null;
-            if (stale != null) {
-              WidgetsBinding.instance.addPostFrameCallback((_) => stale.dispose());
-            }
             return LoginScreen(session: session);
           case SessionStatus.signedIn:
             final history = _history ??= HistoryController(api: widget.services.clipboard);

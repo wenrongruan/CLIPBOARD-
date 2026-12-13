@@ -1,4 +1,5 @@
--- 个人剪贴板 MySQL 初始化脚本。仅在新建的空库中执行，已有的同名表会被删除。
+-- 个人剪贴板 MySQL 初始化脚本（与 core/mysql_database.py Schema v7 对齐）。
+-- 仅在新建的空库中执行，已有的同名表会被删除。
 
 SET NAMES utf8mb4;
 SET FOREIGN_KEY_CHECKS = 0;
@@ -7,17 +8,19 @@ SET FOREIGN_KEY_CHECKS = 0;
 -- Table structure for app_meta
 -- ----------------------------
 DROP TABLE IF EXISTS `app_meta`;
-CREATE TABLE `app_meta`  (
+CREATE TABLE `app_meta` (
   `key` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
   `value` text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
   PRIMARY KEY (`key`) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci ROW_FORMAT = Dynamic;
 
+INSERT INTO `app_meta` (`key`, `value`) VALUES ('schema_version', '7');
+
 -- ----------------------------
 -- Table structure for clipboard_items
 -- ----------------------------
 DROP TABLE IF EXISTS `clipboard_items`;
-CREATE TABLE `clipboard_items`  (
+CREATE TABLE `clipboard_items` (
   `id` bigint NOT NULL AUTO_INCREMENT,
   `content_type` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
   `text_content` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
@@ -30,20 +33,25 @@ CREATE TABLE `clipboard_items`  (
   `created_at` bigint NOT NULL,
   `is_starred` tinyint NULL DEFAULT 0,
   `cloud_id` bigint NULL DEFAULT NULL,
+  `space_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
+  `source_app` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
+  `source_title` text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
+  `space_scope` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci GENERATED ALWAYS AS (COALESCE(`space_id`, '')) STORED,
   PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `content_hash`(`content_hash` ASC) USING BTREE,
+  UNIQUE INDEX `uq_clipboard_space_hash`(`space_scope` ASC, `content_hash` ASC) USING BTREE,
   INDEX `idx_created_at`(`created_at` DESC) USING BTREE,
   INDEX `idx_content_type`(`content_type` ASC) USING BTREE,
   INDEX `idx_device_id`(`device_id` ASC) USING BTREE,
   INDEX `idx_content_hash`(`content_hash` ASC) USING BTREE,
-  INDEX `idx_cloud_id`(`cloud_id` ASC) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 9425 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci ROW_FORMAT = Dynamic;
+  INDEX `idx_cloud_id`(`cloud_id` ASC) USING BTREE,
+  INDEX `idx_clipboard_items_space`(`space_id` ASC) USING BTREE
+) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci ROW_FORMAT = Dynamic;
 
 -- ----------------------------
 -- Table structure for cloud_file_upload_parts
 -- ----------------------------
 DROP TABLE IF EXISTS `cloud_file_upload_parts`;
-CREATE TABLE `cloud_file_upload_parts`  (
+CREATE TABLE `cloud_file_upload_parts` (
   `file_id` bigint NOT NULL,
   `part_number` int NOT NULL,
   `etag` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
@@ -55,7 +63,7 @@ CREATE TABLE `cloud_file_upload_parts`  (
 -- Table structure for cloud_files
 -- ----------------------------
 DROP TABLE IF EXISTS `cloud_files`;
-CREATE TABLE `cloud_files`  (
+CREATE TABLE `cloud_files` (
   `id` bigint NOT NULL AUTO_INCREMENT,
   `cloud_id` bigint NULL DEFAULT NULL,
   `name` varchar(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -75,12 +83,11 @@ CREATE TABLE `cloud_files`  (
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `cloud_id`(`cloud_id` ASC) USING BTREE,
   INDEX `idx_files_sync_state`(`sync_state` ASC) USING BTREE,
-  INDEX `idx_files_cloud_id`(`cloud_id` ASC) USING BTREE,
   INDEX `idx_files_sha`(`content_sha256` ASC) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci ROW_FORMAT = Dynamic;
 
 -- ----------------------------
--- v3.4: spaces / tags / share_links
+-- v3.4: spaces / space_members / tag_definitions / clipboard_tags / share_links
 -- ----------------------------
 
 -- Table structure for spaces
@@ -113,11 +120,11 @@ DROP TABLE IF EXISTS `tag_definitions`;
 CREATE TABLE `tag_definitions` (
   `id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
   `space_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
-  `name` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  `name` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
   `color` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
   `created_at` bigint NOT NULL,
   PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `uniq_tag_space_name`(`space_id` ASC, `name` ASC) USING BTREE,
+  UNIQUE INDEX `uq_tag_space_name`(`space_id` ASC, `name` ASC) USING BTREE,
   INDEX `idx_tags_space`(`space_id` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci ROW_FORMAT = Dynamic;
 
@@ -145,13 +152,5 @@ CREATE TABLE `share_links` (
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uniq_share_token`(`token` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci ROW_FORMAT = Dynamic;
-
--- clipboard_items v3.4 扩展：直接 DROP+CREATE 脚本里已经重建过表，
--- 但该文件是参考 schema、不做增量升级，因此这里用 ALTER 表明新列。
--- 如果从零初始化请改为在 clipboard_items CREATE 语句中直接加列。
-ALTER TABLE `clipboard_items` ADD COLUMN `space_id` varchar(64) NULL DEFAULT NULL;
-ALTER TABLE `clipboard_items` ADD COLUMN `source_app` varchar(255) NULL DEFAULT NULL;
-ALTER TABLE `clipboard_items` ADD COLUMN `source_title` varchar(512) NULL DEFAULT NULL;
-ALTER TABLE `clipboard_items` ADD INDEX `idx_clipboard_items_space`(`space_id` ASC);
 
 SET FOREIGN_KEY_CHECKS = 1;

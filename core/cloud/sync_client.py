@@ -14,7 +14,7 @@ from typing import Optional, TYPE_CHECKING
 
 import httpx
 
-from core.cloud.http import CloudAPIError, requires_plugin_permission
+from core.cloud.http import CloudAPIError, quote_path_segment, requires_plugin_permission
 
 if TYPE_CHECKING:  # pragma: no cover
     from core.cloud_api import CloudAPIClient
@@ -68,11 +68,11 @@ class SyncClient:
         response = self._facade._request("GET", "/api/v1/clipboard/sync", params=params)
         return response.json()
 
-    @requires_plugin_permission("network")
     def delete_item(self, item_id: int) -> bool:
-        """删除云端条目"""
+        """删除云端条目（禁止插件通过代理调用）"""
+        iid = quote_path_segment(item_id, "item_id")
         try:
-            self._facade._request("DELETE", f"/api/v1/clipboard/{item_id}")
+            self._facade._request("DELETE", f"/api/v1/clipboard/{iid}")
             return True
         except CloudAPIError as e:
             logger.warning(f"删除云端条目失败 (id={item_id}): {e}")
@@ -81,8 +81,9 @@ class SyncClient:
     @requires_plugin_permission("network")
     def toggle_star(self, item_id: int) -> bool:
         """切换云端条目收藏状态"""
+        iid = quote_path_segment(item_id, "item_id")
         try:
-            self._facade._request("PUT", f"/api/v1/clipboard/{item_id}/star")
+            self._facade._request("PUT", f"/api/v1/clipboard/{iid}/star")
             return True
         except CloudAPIError as e:
             logger.warning(f"切换收藏状态失败 (id={item_id}): {e}")
@@ -93,10 +94,11 @@ class SyncClient:
     @requires_plugin_permission("network")
     def upload_image(self, item_id: int, image_data: bytes) -> bool:
         """上传图片数据到云端"""
+        iid = quote_path_segment(item_id, "item_id")
         try:
             self._facade._request(
                 "POST",
-                f"/api/v1/clipboard/{item_id}/image",
+                f"/api/v1/clipboard/{iid}/image",
                 content=image_data,
                 headers={"Content-Type": "application/octet-stream"},
             )
@@ -108,7 +110,8 @@ class SyncClient:
     @requires_plugin_permission("network")
     def get_image_url(self, item_id: int) -> str:
         """获取图片下载 URL（presigned URL）"""
-        response = self._facade._request("GET", f"/api/v1/clipboard/{item_id}/image-url")
+        iid = quote_path_segment(item_id, "item_id")
+        response = self._facade._request("GET", f"/api/v1/clipboard/{iid}/image-url")
         return response.json().get("url", "")
 
     @requires_plugin_permission("network")
@@ -120,13 +123,13 @@ class SyncClient:
         if not self._http._validate_storage_url(url, self._http._ALLOWED_DOWNLOAD_DOMAINS):
             return None
         try:
-            with self._http._client.stream("GET", url, timeout=30.0) as resp:
+            with self._http._client.stream("GET", url, timeout=30.0, follow_redirects=False) as resp:
                 if resp.status_code == 200:
-                    ct = resp.headers.get("Content-Type", "")
+                    ct = (resp.headers.get("Content-Type", "") or "").split(";")[0].strip().lower()
                     if not ct.startswith("image/") and ct != "application/octet-stream":
                         logger.warning(f"下载的不是图片 (Content-Type: {ct})")
                         return None
-                    
+
                     data = bytearray()
                     for chunk in resp.iter_bytes(chunk_size=8192):
                         data.extend(chunk)
@@ -135,5 +138,5 @@ class SyncClient:
                             return None
                     return bytes(data)
         except httpx.HTTPError as e:
-            logger.warning(f"图片下载失败 (item_id={item_id}): {e}")
+            logger.warning(f"图片下载失败 (item_id={item_id}): {type(e).__name__}")
         return None

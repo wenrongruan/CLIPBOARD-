@@ -385,10 +385,18 @@ class MainWindow(EdgeHiddenWindow):
     # ========== 关闭 ==========
 
     def closeEvent(self, event):
-        """系统关闭请求统一走退出按钮逻辑,同时清理 controller 引用避免 Qt 循环。"""
+        """系统关闭请求统一走退出按钮逻辑,同时清理定时器和 controller 引用避免 Qt 循环。"""
+        for timer_name in ("_mouse_check_timer", "_protection_timer", "_feedback_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
         if IS_MACOS:
             self._request_quit()
             event.accept()
+            super().closeEvent(event)
             return
         for ctrl in (
             getattr(self, "list_controller", None),

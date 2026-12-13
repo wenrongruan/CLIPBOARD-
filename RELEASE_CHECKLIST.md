@@ -14,9 +14,10 @@ Use this checklist before tagging or packaging a SharedClipboard release.
 
 Run the full suite:
 
-```powershell
-python -m pytest tests -q
-python scripts/gen_hash_vectors.py --check
+```bash
+python3 -m pytest tests -q
+python3 -m pytest tests/test_lan.py tests/test_lan_screen.py --allow-network -q
+python3 scripts/gen_hash_vectors.py --check
 ```
 
 Run the local main-path E2E explicitly:
@@ -106,11 +107,11 @@ Windows:
 macOS:
 
 - Confirm menu-bar/tray behavior.
-- Confirm input monitoring/accessibility permission handling.
-- Confirm app quits cleanly.
-- Confirm data directory is under `~/Library/Application Support/SharedClipboard/`.
-- For Mac App Store builds, prefer `./build_appstore.sh` so versioning, sandbox entitlements, and embedded provisioning profile selection stay consistent.
-- After packaging, use `./upload_appstore.sh` with either `APPLE_APP_PASSWORD` or `ASC_API_KEY` / `ASC_API_ISSUER` to avoid reopening the browser just for upload.
+- Confirm input monitoring/accessibility/screen recording permission handling.
+- Confirm app quits cleanly (`NSSupportsSuddenTermination = false`).
+- Standalone builds (`./build_mac.sh`): confirm data directory is under `~/Library/Application Support/SharedClipboard/`, and sign/notarize with Developer ID before distribution.
+- Mac App Store builds (`./build_appstore.sh`): confirm sandbox data directory is under `~/Library/Containers/com.wenrongruan.sharedclipboard/Data/Library/Application Support/SharedClipboard/`, configure signing via `.env.release` or environment variables, and run `./release_smoke_macos.sh` to verify bundle metadata, entitlements, and excluded LAN/video modules.
+- After packaging, use `./upload_appstore.sh` with either `APPLE_APP_PASSWORD` or `ASC_API_KEY` / `ASC_API_ISSUER` to upload.
 
 Linux:
 

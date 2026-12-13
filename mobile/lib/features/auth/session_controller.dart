@@ -24,6 +24,7 @@ class SessionController extends ChangeNotifier {
   final DeviceIdentity device;
 
   SessionStatus _status = SessionStatus.starting;
+  int _sessionEpoch = 0;
   String? _email;
   DeviceStatus _deviceStatus = DeviceStatus.unknown;
   String? _deviceMessage;
@@ -41,10 +42,14 @@ class SessionController extends ChangeNotifier {
       _set(SessionStatus.signedOut);
       return;
     }
+    final epoch = _sessionEpoch;
     try {
       final me = await auth.me();
-      _email = me['email'] as String?;
+      if (epoch != _sessionEpoch) return;
+      final rawEmail = me['email'];
+      _email = rawEmail is String ? rawEmail : null;
     } on CloudApiError catch (e) {
+      if (epoch != _sessionEpoch) return;
       if (e.isUnauthorized) {
         await api.clearTokens();
         _set(SessionStatus.signedOut);
@@ -52,6 +57,7 @@ class SessionController extends ChangeNotifier {
       }
       // 网络/服务端暂时不可用：保持登录。
     }
+    if (epoch != _sessionEpoch) return;
     _set(SessionStatus.signedIn);
     await registerDevice();
   }
@@ -72,6 +78,7 @@ class SessionController extends ChangeNotifier {
     } on CloudApiError catch (e) {
       throw SessionException(describeApiError(e));
     }
+    _sessionEpoch++;
     _email = email;
     _set(SessionStatus.signedIn);
     await registerDevice();
@@ -79,14 +86,17 @@ class SessionController extends ChangeNotifier {
 
   /// 注册本机设备。超限不是登录失败：保持登录，让用户去「设备管理」腾位置后重试。
   Future<void> registerDevice() async {
+    final epoch = _sessionEpoch;
     try {
       await auth.registerDevice(
         deviceName: device.deviceName,
         platform: device.platform,
       );
+      if (epoch != _sessionEpoch || _status != SessionStatus.signedIn) return;
       _deviceStatus = DeviceStatus.registered;
       _deviceMessage = null;
     } on CloudApiError catch (e) {
+      if (epoch != _sessionEpoch || _status != SessionStatus.signedIn) return;
       if (e.isNetworkError) {
         // 单纯没网：用户无事可做，不弹横幅（否则离线启动会和列表的错误提示重复，
         // 还带着毫无意义的「设备管理」按钮）。保持 unknown，联网后第一次刷新成功会补注册。
@@ -101,7 +111,18 @@ class SessionController extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    _sessionEpoch++;
     await auth.logout();
+    _email = null;
+    _deviceStatus = DeviceStatus.unknown;
+    _deviceMessage = null;
+    _set(SessionStatus.signedOut);
+  }
+
+  /// 仅清除本地会话（如本机已被服务端移除撤销 refresh token 时使用，避免再阻塞等 /logout）。
+  Future<void> clearLocalSession() async {
+    _sessionEpoch++;
+    await api.clearTokens();
     _email = null;
     _deviceStatus = DeviceStatus.unknown;
     _deviceMessage = null;
@@ -110,6 +131,7 @@ class SessionController extends ChangeNotifier {
 
   /// [ApiClient] 在 refresh 被服务端拒绝、本地登录态已清除时回调。
   void handleSessionExpired() {
+    _sessionEpoch++;
     _email = null;
     _deviceStatus = DeviceStatus.unknown;
     _deviceMessage = null;
