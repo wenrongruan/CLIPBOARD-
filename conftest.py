@@ -64,6 +64,11 @@ def _qt_application():
     yield app
 
 
+@pytest.fixture(scope="session")
+def qapp(_qt_application):
+    return _qt_application
+
+
 @pytest.fixture(autouse=True)
 def _isolated_user_state(tmp_path, monkeypatch, _qt_application):
     global _active_directory
@@ -140,7 +145,9 @@ def _finish_background_resources(monkeypatch, _isolated_user_state):
     for resource in resources:
         if isinstance(resource, HttpClient):
             resource.close()
+    QCoreApplication.processEvents()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    QCoreApplication.processEvents()
     if failures:
         pytest.fail("Background teardown failed: " + "; ".join(failures))
 

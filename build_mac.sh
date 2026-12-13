@@ -72,7 +72,10 @@ pyinstaller --onefile --windowed \
     --add-data "i18n_strings:i18n_strings" \
     --add-data "plugins:plugins" \
     --add-data "Info.plist:." \
-    --collect-submodules zeroconf --hidden-import "PySide6.QtCore" \
+    --collect-submodules zeroconf \
+    --collect-submodules av \
+    --collect-binaries av \
+    --hidden-import "PySide6.QtCore" \
     --hidden-import "PySide6.QtGui" \
     --hidden-import "PySide6.QtWidgets" \
     --hidden-import "PIL" \

@@ -13,6 +13,10 @@ from i18n import t
 def status_text(service):
     if service.active:
         return t("lan_controlling" if service.control.controller else "lan_controlled")
+    if service.window_active:
+        return t("lan_controlling" if service.control.controller else "lan_screen_controlling")
+    if service.screen_streaming:
+        return t("lan_screen_viewing")
     return t("lan_" + service.status)
 
 
@@ -126,22 +130,32 @@ class LanTab(QScrollArea):
         self.reject = QPushButton(t("lan_no"))
         row(self.code, self.accept, self.reject).setStretch(0, 1)
         self.checks = {}
-        for key in ("mouse", "keyboard", "text", "images", "auto"):
+        for key in ("mouse", "keyboard", "text", "images", "screen", "auto"):
             box = QCheckBox(t("lan_" + key))
             box.setChecked(getattr(s, "lan_" + key))
+            if key == "screen":
+                box.setToolTip(t("lan_screen_hint"))
             box.toggled.connect(lambda checked, k=key: service.configure(**{"lan_" + k: checked}))
             self.checks[key] = box
         row(*self.checks.values())
+        self.screen_btn = QPushButton(t("lan_view_screen"))
+        self.screen_btn.clicked.connect(self._screen_action)
+        self.screen_hint = label()
+        row(self.screen_btn, self.screen_hint).setStretch(1, 1)
         self.warning = label()
         layout.addWidget(self.warning)
         self.privacy_links = []
         if sys.platform == "darwin":
-            for key, pane in (("accessibility", "Accessibility"), ("listen", "ListenEvent")):
+            for key, pane in (
+                ("accessibility", "Accessibility"),
+                ("listen", "ListenEvent"),
+                ("screen_recording", "ScreenCapture"),
+            ):
                 button = QPushButton(t("lan_" + key))
                 url = QUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane)
                 button.clicked.connect(lambda checked=False, link=url: QDesktopServices.openUrl(link))
-                self.privacy_links.append(button)
-            row(*self.privacy_links)
+                self.privacy_links.append((key, button))
+            row(*(btn for _, btn in self.privacy_links))
         self.screens = ScreenLayout(s.lan_edge)
         self.edge = QComboBox()
         for side in ("right", "left", "top", "bottom"):
@@ -162,8 +176,15 @@ class LanTab(QScrollArea):
         self.accept.clicked.connect(lambda: service.confirm(True))
         self.reject.clicked.connect(lambda: service.confirm(False))
         service.changed.connect(self.refresh)
+        service.screen_state_changed.connect(self.refresh)
         service.notice.connect(self._show_notice, Qt.QueuedConnection)
         self.refresh()
+
+    def _screen_action(self):
+        if settings().lan_controller:
+            self.service.open_screen_viewer()
+        else:
+            self.service.stop_screen_sharing()
 
     def _show_notice(self, key):
         self.feedback.setText(t("lan_" + key))
@@ -234,14 +255,52 @@ class LanTab(QScrollArea):
         for widget in (self.accept, self.reject, self.challenge, self.code):
             widget.setVisible(bool(service.code))
         self.code.setText(service.code)
+        screen_box = self.checks["screen"]
+        screen_box.setVisible(not s.lan_controller)
+        if screen_box.isChecked() != s.lan_screen:
+            screen_box.blockSignals(True)
+            screen_box.setChecked(s.lan_screen)
+            screen_box.blockSignals(False)
+        if s.lan_controller:
+            self.screen_btn.setVisible(service.online)
+            self.screen_btn.setText(t("lan_view_screen"))
+            self.screen_btn.setEnabled(service.can_view_screen)
+            if not service.online:
+                hint = ""
+            elif not service._codec_available():
+                hint = t("lan_screen_dependency")
+            elif not service.peer_screen_supported:
+                hint = t("lan_screen_unsupported")
+            elif not service.peer_screen_enabled:
+                hint = t("lan_screen_disabled")
+            else:
+                hint = ""
+            self.screen_hint.setText(hint)
+            self.screen_hint.setVisible(bool(hint))
+        else:
+            self.screen_btn.setVisible(service.screen_streaming)
+            self.screen_btn.setText(t("lan_stop_screen"))
+            self.screen_btn.setEnabled(service.screen_streaming)
+            self.screen_hint.setText(t("lan_screen_hint") if not service.screen_streaming else "")
+            self.screen_hint.setVisible(not service.screen_streaming)
         for widget in (self.edge, self.edge_title, self.screens):
             widget.setVisible(s.lan_controller)
-        warn = (s.lan_mouse or s.lan_keyboard) and service.online and not (
+        input_warn = (s.lan_mouse or s.lan_keyboard) and service.online and not (
             service.control and (service.control.keyboard or service.control.mouse))
-        self.warning.setVisible(warn)
-        for button in self.privacy_links:
-            button.setVisible(warn and service.permission_error)
-        self.warning.setText(t("lan_permissions" if service.permission_error else "lan_no_input"))
+        screen_warn = (not s.lan_controller) and s.lan_screen and service.screen_permission_error
+        self.warning.setVisible(input_warn or screen_warn)
+        for key, button in self.privacy_links:
+            if key == "screen_recording":
+                button.setVisible(screen_warn)
+            else:
+                button.setVisible(input_warn and service.permission_error)
+        if screen_warn and input_warn:
+            input_msg = t("lan_permissions" if service.permission_error else "lan_no_input")
+            self.warning.setText(f"{input_msg}\n{t('lan_screen_permissions')}")
+        elif screen_warn:
+            self.warning.setText(t("lan_screen_permissions"))
+        else:
+            self.warning.setText(t("lan_permissions" if service.permission_error else "lan_no_input"))
 
     def hideEvent(self, event):
         if self.service.code:

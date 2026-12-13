@@ -1,5 +1,6 @@
 """LAN-only discovery, TLS pairing and transport. All sockets live on one asyncio loop."""
 import asyncio
+import collections
 import contextlib
 import ipaddress
 import json
@@ -14,9 +15,19 @@ from . import identity
 PORT = 46783
 SERVICE = "_sc-lan._tcp.local."
 HEADER = struct.Struct("!QcI")
+VIDEO_HEADER = struct.Struct("!HBBI")
 MAX_CLIP = 16 * 1024 * 1024
+MAX_VIDEO_PACKET = 4 * 1024 * 1024
 MAX_PIXELS = 24_000_000
+VIDEO_CODEC_H264 = 1
 logger = logging.getLogger(__name__)
+
+
+def _set_nodelay(writer):
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        with contextlib.suppress(OSError, AttributeError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
 def local_ip(address):
@@ -122,8 +133,39 @@ class Network(threading.Thread):
         self.clips = asyncio.Queue(maxsize=1)
         self.addresses = asyncio.Queue(maxsize=32)
         self.answer = asyncio.Queue(maxsize=1)
+        self._video_lock = threading.Lock()
+        self._video_queue = collections.deque()
+        self._video_seq = 0
+        self._aux_ready = None
+        self._video_sink = None
         self.verified = False
         self.writers = []
+
+    def set_video_sink(self, sink):
+        self._video_sink = sink
+
+    def video_backlog(self):
+        with self._video_lock:
+            return len(self._video_queue)
+
+    def clear_video(self):
+        with self._video_lock:
+            self._video_queue.clear()
+
+    def send_video(self, stream_id, flags, pts_ms, payload, codec=VIDEO_CODEC_H264):
+        if self.closed.is_set() or not payload:
+            return
+        if len(payload) > MAX_VIDEO_PACKET - VIDEO_HEADER.size:
+            logger.warning("Dropping oversized LAN video packet (%d bytes)", len(payload))
+            return
+        with self._video_lock:
+            if len(self._video_queue) >= 32:
+                logger.debug("Dropping LAN video packet due to send queue backlog")
+                return
+            self._video_queue.append((stream_id & 0xFFFF, flags & 0xFF, codec & 0xFF, pts_ms & 0xFFFFFFFF, payload))
+        if self.loop and self._aux_ready is not None:
+            with contextlib.suppress(RuntimeError):
+                self.loop.call_soon_threadsafe(self._aux_ready.set)
 
     def report(self, event, value=None):
         if not self.closed.is_set():
@@ -157,6 +199,8 @@ class Network(threading.Thread):
                     return
                 queue.get_nowait()
             queue.put_nowait(value)
+            if queue is self.clips and self._aux_ready is not None:
+                self._aux_ready.set()
 
         if self.loop and not self.closed.is_set():
             with contextlib.suppress(RuntimeError):
@@ -165,6 +209,7 @@ class Network(threading.Thread):
     async def _run(self):
         self.task = asyncio.current_task()
         self.loop = asyncio.get_running_loop()
+        self._aux_ready = asyncio.Event()
         if self.closed.is_set():
             return
         try:
@@ -288,13 +333,15 @@ class Network(threading.Thread):
         await self._session(reader, writer, aux, out, ip)
 
     async def _session(self, reader, writer, aux, out, ip):
+        _set_nodelay(writer)
+        _set_nodelay(out)
         self.verified = True
         self.report("connected", ip)
         async with asyncio.TaskGroup() as group:
             group.create_task(self._receive(reader))
             group.create_task(self._send(writer))
-            group.create_task(self._read_clips(aux))
-            group.create_task(self._send_clips(out))
+            group.create_task(self._read_aux(aux))
+            group.create_task(self._send_aux(out))
 
     async def _send(self, writer):
         while True:
@@ -312,25 +359,60 @@ class Network(threading.Thread):
                 raise ValueError("Invalid message")
             self.report("message", message)
 
-    async def _send_clips(self, writer):
+    async def _send_aux(self, writer):
         while True:
-            seq, kind, value, limit = await self.clips.get()
-            try:
-                data = await asyncio.to_thread(encode_clip, kind, value, limit)
-            except Exception:
-                self.report("clip_error", seq)
+            if not self.clips.empty():
+                seq, kind, value, limit = self.clips.get_nowait()
+                try:
+                    data = await asyncio.to_thread(encode_clip, kind, value, limit)
+                except Exception:
+                    self.report("clip_error", seq)
+                    continue
+                writer.write(HEADER.pack(seq, kind[:1].encode(), len(data)))
+                writer.write(data)
+                await writer.drain()
                 continue
-            writer.write(HEADER.pack(seq, kind[:1].encode(), len(data)))
-            writer.write(data)
-            await writer.drain()
+            pkt = None
+            with self._video_lock:
+                if self._video_queue:
+                    pkt = self._video_queue.popleft()
+            if pkt is not None:
+                stream_id, flags, codec, pts_ms, payload = pkt
+                self._video_seq += 1
+                total = VIDEO_HEADER.size + len(payload)
+                writer.write(HEADER.pack(self._video_seq, b"v", total))
+                writer.write(VIDEO_HEADER.pack(stream_id, flags, codec, pts_ms))
+                writer.write(payload)
+                await writer.drain()
+                continue
+            self._aux_ready.clear()
+            if not self.clips.empty():
+                continue
+            with self._video_lock:
+                if self._video_queue:
+                    continue
+            await self._aux_ready.wait()
 
-    async def _read_clips(self, reader):
-        last = 0
+    async def _read_aux(self, reader):
+        last_clip = 0
+        last_video = 0
         while True:
             seq, kind, length = HEADER.unpack(await reader.readexactly(HEADER.size))
-            if seq <= last or not 0 < length <= MAX_CLIP:
+            if kind == b"v":
+                if seq <= last_video or not VIDEO_HEADER.size < length <= MAX_VIDEO_PACKET:
+                    raise ValueError("Invalid video frame")
+                last_video = seq
+                raw = await reader.readexactly(length)
+                stream_id, flags, codec, pts_ms = VIDEO_HEADER.unpack_from(raw, 0)
+                if codec != VIDEO_CODEC_H264:
+                    raise ValueError("Unsupported video codec")
+                sink = self._video_sink
+                if sink is not None:
+                    sink(stream_id, flags, pts_ms, raw[VIDEO_HEADER.size:])
+                continue
+            if seq <= last_clip or not 0 < length <= MAX_CLIP:
                 raise ValueError("Invalid clipboard frame")
-            last = seq
+            last_clip = seq
             data = await reader.readexactly(length)
             name, value = await asyncio.to_thread(decode_clip, kind, data)
             self.report("clip", (seq, name, value, length))

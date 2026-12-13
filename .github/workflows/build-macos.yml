@@ -34,7 +34,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --onefile --windowed --name "SharedClipboard" --icon "NONE" --add-data "core;core" --add-data "ui;ui" --add-data "utils;utils" --add-data "sql/migrations;sql/migrations" --add-data "i18n_strings;i18n_strings" --add-data "plugins;plugins" --collect-submodules zeroconf --hidden-import "PySide6.QtCore" --hidden-import "PySide6.QtGui" --hidden-import "PySide6.QtWidgets" --hidden-import "PIL" main.py
+          pyinstaller --onefile --windowed --noconfirm --clean --name "SharedClipboard" --icon "icons\app.ico" --add-data "icons;icons" --add-data "core;core" --add-data "ui;ui" --add-data "utils;utils" --add-data "sql/migrations;sql/migrations" --add-data "i18n_strings;i18n_strings" --add-data "plugins;plugins" --collect-submodules zeroconf --collect-submodules av --collect-binaries av --collect-submodules keyring --hidden-import "PySide6.QtCore" --hidden-import "PySide6.QtGui" --hidden-import "PySide6.QtWidgets" --hidden-import "PIL" --hidden-import "pymysql" --hidden-import "httpx" --hidden-import "keyring.backends.Windows" --hidden-import "core.source_app.windows" --hidden-import "core.lan.windows" --hidden-import "core.lan.screen" --hidden-import "core.lan.video" --hidden-import "ui.lan_screen_window" --hidden-import "ui.lan_screen_banner" --hidden-import "ifaddr" --hidden-import "pynput.keyboard._win32" --hidden-import "pynput.mouse._win32" --hidden-import "psutil" --hidden-import "win32gui" --hidden-import "win32process" main.py
 
       - name: Upload Windows EXE
         uses: actions/upload-artifact@v4
@@ -74,7 +74,10 @@ jobs:
             --add-data "sql/migrations:sql/migrations" \
             --add-data "i18n_strings:i18n_strings" \
             --add-data "plugins:plugins" \
-            --collect-submodules zeroconf --hidden-import "PySide6.QtCore" \
+            --collect-submodules zeroconf \
+            --collect-submodules av \
+            --collect-binaries av \
+            --hidden-import "PySide6.QtCore" \
             --hidden-import "PySide6.QtGui" \
             --hidden-import "PySide6.QtWidgets" \
             --hidden-import "PIL" \

@@ -93,7 +93,7 @@ pip install --quiet --upgrade pip
 # 时 CloudTab 导入 httpx 直接崩溃。改成跟随 requirements.txt 后不会再因漏装依赖而崩。
 # 用 -r 读过滤后的文件（而非命令替换），避免平台 marker 里的空格被 word-split 破坏。
 APPSTORE_REQ="$VENV_DIR/requirements.appstore.txt"
-grep -vE '^\s*#|^\s*$|^(pynput|zeroconf|cryptography)' "$SCRIPT_DIR/requirements.txt" > "$APPSTORE_REQ"
+grep -vE '^\s*#|^\s*$|^(pynput|zeroconf|cryptography|av)([^a-zA-Z0-9_-]|$)' "$SCRIPT_DIR/requirements.txt" > "$APPSTORE_REQ"
 pip install --quiet -r "$APPSTORE_REQ"
 pip install --quiet pyinstaller
 
@@ -159,6 +159,11 @@ pyinstaller \
     --exclude-module core.lan.identity \
     --exclude-module core.lan.mac \
     --exclude-module core.lan.windows \
+    --exclude-module core.lan.screen \
+    --exclude-module core.lan.video \
+    --exclude-module ui.lan_screen_window \
+    --exclude-module ui.lan_screen_banner \
+    --exclude-module av \
     --target-arch "$TARGET_ARCH" \
     $ICON_ARG \
     --add-data "icons:icons" \

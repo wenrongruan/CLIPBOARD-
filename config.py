@@ -153,6 +153,8 @@ class AppSettings:
     lan_keyboard: bool = True
     lan_text: bool = True
     lan_images: bool = True
+    lan_screen: bool = False
+    lan_screen_quality: str = 'balanced'
     lan_auto: bool = True
     lan_edge: str = 'right'
     lan_address: str = ''
@@ -292,6 +294,12 @@ def _snapshot_from_dict(data: dict) -> Tuple[AppSettings, dict]:
         lan_keyboard=data.get("lan_keyboard", True) is True,
         lan_text=data.get("lan_text", True) is True,
         lan_images=data.get("lan_images", True) is True,
+        lan_screen=data.get("lan_screen", False) is True,
+        lan_screen_quality=(
+            data.get("lan_screen_quality")
+            if data.get("lan_screen_quality") in ("smooth", "balanced", "hd")
+            else "balanced"
+        ),
         lan_auto=data.get("lan_auto", True) is True,
         lan_edge=_as_str(data.get("lan_edge"), 'right'),
         lan_address=_as_str(data.get("lan_address"), ''),
@@ -349,6 +357,8 @@ def _snapshot_to_dict(s: AppSettings, extras: dict) -> dict:
         "lan_keyboard": s.lan_keyboard,
         "lan_text": s.lan_text,
         "lan_images": s.lan_images,
+        "lan_screen": s.lan_screen,
+        "lan_screen_quality": s.lan_screen_quality,
         "lan_auto": s.lan_auto,
         "lan_edge": s.lan_edge,
         "lan_address": s.lan_address,

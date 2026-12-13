@@ -276,6 +276,7 @@ class ClipboardApp:
         if hasattr(self, "lan_menu"):
             # Menus are rebuilt on language changes, the service lives for the whole app.
             self.ctx.lan.changed.connect(self._refresh_lan_menu)
+            self.ctx.lan.screen_state_changed.connect(self._refresh_lan_menu)
             self.ctx.lan.notice.connect(self._show_lan_notice, Qt.QueuedConnection)
 
         self.tray_icon.activated.connect(self._on_tray_activated)
@@ -322,6 +323,8 @@ class ClipboardApp:
             lan = self.ctx.lan
             self.lan_menu = menu.addMenu(t("lan_title"))
             self.lan_menu.addAction(t("lan_title") + "…", lambda: self.main_window._show_settings("lan"))
+            self.lan_view_screen = self.lan_menu.addAction(t("lan_view_screen"), lan.open_screen_viewer)
+            self.lan_stop_screen = self.lan_menu.addAction(t("lan_stop_screen"), lan.stop_screen_sharing)
             self.lan_home = self.lan_menu.addAction(t("lan_home"), lan.home)
             self.lan_pause = self.lan_menu.addAction(t("lan_pause"), lan.pause)
             self.lan_disconnect = self.lan_menu.addAction(t("lan_disconnect"), lan.disconnect)
@@ -345,7 +348,11 @@ class ClipboardApp:
         lan = self.ctx.lan
         self.lan_menu.setTitle(t("lan_title") + " · " + status_text(lan))
         self.tray_icon.setToolTip(t("app_name") + (" · " + status_text(lan) if lan.online else ""))
-        self.lan_home.setEnabled(lan.active)
+        self.lan_view_screen.setVisible(settings().lan_controller)
+        self.lan_view_screen.setEnabled(lan.can_view_screen)
+        self.lan_stop_screen.setVisible(not settings().lan_controller and lan.screen_streaming)
+        self.lan_stop_screen.setEnabled(lan.screen_streaming)
+        self.lan_home.setEnabled(lan.active or lan.window_active)
         self.lan_pause.setText(t("lan_resume" if lan.paused else "lan_pause"))
         self.lan_pause.setEnabled(settings().lan_enabled)
         self.lan_disconnect.setEnabled(settings().lan_enabled)

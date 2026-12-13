@@ -58,7 +58,10 @@ echo [3/4] 生成单文件 Windows 程序...
     --add-data "plugins;plugins" ^
     --add-data "sql/migrations;sql/migrations" ^
     --add-data "i18n_strings;i18n_strings" ^
-    --collect-submodules zeroconf --hidden-import "PySide6.QtCore" ^
+    --collect-submodules zeroconf ^
+    --collect-submodules av ^
+    --collect-binaries av ^
+    --hidden-import "PySide6.QtCore" ^
     --hidden-import "PySide6.QtGui" ^
     --hidden-import "PySide6.QtWidgets" ^
     --hidden-import "PIL" ^
@@ -66,6 +69,14 @@ echo [3/4] 生成单文件 Windows 程序...
     --hidden-import "httpx" ^
     --hidden-import "keyring.backends.Windows" ^
     --hidden-import "core.source_app.windows" ^
+    --hidden-import "core.lan.windows" ^
+    --hidden-import "core.lan.screen" ^
+    --hidden-import "core.lan.video" ^
+    --hidden-import "ui.lan_screen_window" ^
+    --hidden-import "ui.lan_screen_banner" ^
+    --hidden-import "ifaddr" ^
+    --hidden-import "pynput.keyboard._win32" ^
+    --hidden-import "pynput.mouse._win32" ^
     --hidden-import "psutil" ^
     --hidden-import "win32gui" ^
     --hidden-import "win32process" ^
