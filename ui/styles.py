@@ -155,6 +155,15 @@ QPushButton#tabBtn {
 QPushButton#tabBtn:hover { color: $accent; }
 QPushButton#tabBtn:checked { color: $accent; border-bottom-color: $accent; }
 QPushButton#tabBtn:focus { background: $accent_soft; }
+QToolButton#typeFilterButton {
+    background: transparent; color: $secondary; border: 1px solid transparent;
+    font-size: 12px; font-weight: 600; min-width: 28px; padding: 4px 10px;
+}
+QToolButton#typeFilterButton:hover { background: $hover; }
+QToolButton#typeFilterButton:checked {
+    background: $accent_soft; color: $accent; border-color: $accent_border;
+}
+QToolButton#typeFilterButton:focus { border-color: $accent; }
 QToolButton#viewButton { background: transparent; border: 1px solid transparent; padding: 0; }
 QToolButton#viewButton:hover { background: $hover; }
 QToolButton#viewButton:checked { background: $surface; border-color: $border; }

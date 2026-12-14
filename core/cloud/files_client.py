@@ -177,12 +177,13 @@ class FilesClient:
 
         host = urlparse(url).hostname or "<unknown>"
         try:
-            resp = self._http._client.put(
-                url,
-                content=_iter(),
-                headers=request_headers,
-                timeout=httpx.Timeout(connect=10.0, read=120.0, write=300.0, pool=300.0),
-            )
+            with self._http.connection() as client:
+                resp = client.put(
+                    url,
+                    content=_iter(),
+                    headers=request_headers,
+                    timeout=httpx.Timeout(connect=10.0, read=120.0, write=300.0, pool=300.0),
+                )
         except CloudAPIError:
             raise
         except httpx.HTTPError as e:
@@ -234,7 +235,7 @@ class FilesClient:
         host = urlparse(url).hostname or "<unknown>"
         _success = False
         try:
-            with self._http._client.stream(
+            with self._http.connection() as client, client.stream(
                 "GET", url,
                 timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=300.0),
                 follow_redirects=False,

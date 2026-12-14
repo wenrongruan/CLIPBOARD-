@@ -207,11 +207,9 @@ class CloudLifecycleController(QObject):
         db = getattr(repo, "db", None)
         if db is None or not (hasattr(db, "execute_read") and hasattr(db, "execute_with_retry")):
             return
-        account = (
-            getattr(parent.cloud_api, "user_id", "")
-            or settings().cloud_user_email
-            or ""
-        )
+        # 与 _prepare_bootstrap 和文件仓库使用同一个持久化标识。登录响应
+        # 有服务器 ID，但重启恢复会话时只有邮箱，混用会误删远端记录和补拉队列。
+        account = settings().cloud_user_email or getattr(parent.cloud_api, "user_id", "")
         if not account:
             return
         try:

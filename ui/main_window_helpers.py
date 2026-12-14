@@ -35,6 +35,7 @@ from config import (
     get_mysql_config,
     apply_profile,
 )
+from core.models import ContentType
 from i18n import t, set_language
 from ui.thread_utils import track_thread
 from .icons import icon, set_label_icon
@@ -54,12 +55,27 @@ def build_clipboard_page(window) -> QWidget:
     clip_layout.setContentsMargins(0, 0, 0, 0)
     clip_layout.setSpacing(10)
 
-    # 视图切换(列表 / 时间线)
+    # 类型筛选和视图切换分别互斥，切换视图时保留类型。
     view_row = QHBoxLayout()
     view_row.setSpacing(4)
-    section_label = QLabel(t("recent_records"))
-    section_label.setObjectName("sectionCaption")
-    view_row.addWidget(section_label)
+    window._type_group = QButtonGroup(window)
+    for content_type, label in (
+        (None, t("filter_all")),
+        (ContentType.TEXT, t("filter_text")),
+        (ContentType.IMAGE, t("filter_image")),
+    ):
+        btn = QToolButton()
+        btn.setObjectName("typeFilterButton")
+        btn.setText(label)
+        btn.setAccessibleName(label)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setCheckable(True)
+        btn.setChecked(content_type is None)
+        btn.clicked.connect(
+            lambda checked, kind=content_type: window.list_controller.set_content_type(kind)
+        )
+        window._type_group.addButton(btn)
+        view_row.addWidget(btn)
     view_row.addStretch()
     window.view_list_btn = QToolButton()
     window.view_list_btn.setIcon(icon("list"))

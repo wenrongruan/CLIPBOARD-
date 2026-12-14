@@ -13,7 +13,8 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-- 支持收藏、标签、来源应用筛选、边缘停靠和结构化搜索。
+- 点击历史列表上方的「文本」或「图片」只看该类型的记录，点击「全部」恢复显示两种类型。可与搜索、收藏、标签和来源应用筛选一起使用。
+- 支持边缘停靠和结构化搜索。
 - 从托盘菜单选择区域、全屏或窗口截图。截图会进入历史，默认同时复制到剪贴板。
 - 可在设置中启用云同步或配置个人 MySQL 数据库。请为客户端使用独立的数据库。
 - 内置插件包括 `smart_text` 和 `ai_image_gen`。后者需另行配置外部工具。Mac App Store 版本仅包含 `smart_text`。详见[插件系统](PLUGIN_SYSTEM_DESIGN.md)。

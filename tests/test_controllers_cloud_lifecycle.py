@@ -108,6 +108,40 @@ def test_controller_constructs(qapp):
     parent.deleteLater()
 
 
+def test_same_login_after_restart_keeps_remote_images_and_pending_downloads(qapp, tmp_path):
+    from config import update_settings
+    from core.database import DatabaseManager
+    from core.models import ImageClipboardItem
+    from core.repository import ClipboardRepository
+
+    update_settings(cloud_user_email="me@example.com", device_id="mac")
+    parent = QWidget()
+    parent.cloud_api = SimpleNamespace(user_id="server-user-id")
+    db = DatabaseManager(str(tmp_path / "account.db"))
+    repo = parent.repository = ClipboardRepository(db)
+    controller = CloudLifecycleController(parent, None)
+    try:
+        controller._bind_account_scope_if_available()
+        row_id = repo.add_item(ImageClipboardItem(
+            content_hash="remote", device_id="other", image_data=b"saved",
+        ))
+        repo.set_cloud_id(row_id, 11)
+        repo.set_meta("cloud_sync_image_retries", '[{"item":{"id":12}}]')
+        # 恢复登录态时 HttpClient 只知道邮箱，服务端用户 ID 不在内存中。
+        parent.cloud_api = SimpleNamespace(user_id="me@example.com")
+        controller._bind_account_scope_if_available()
+        assert repo.get_by_cloud_id(11).image_data == b"saved"
+        assert repo.get_meta("cloud_sync_image_retries") == '[{"item":{"id":12}}]'
+        update_settings(cloud_user_email="other@example.com")
+        parent.cloud_api = SimpleNamespace(user_id="another-id")
+        controller._bind_account_scope_if_available()
+        assert repo.get_by_cloud_id(11) is None
+        assert repo.get_meta("cloud_sync_image_retries") is None
+    finally:
+        db.close()
+        parent.deleteLater()
+
+
 def test_existing_file_page_rebinds_after_login(qapp):
     parent = QWidget()
     parent.cloud_api = MagicMock()

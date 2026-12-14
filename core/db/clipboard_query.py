@@ -9,7 +9,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from ..base_database import AbstractDatabaseManager
-from ..models import ClipboardItem
+from ..models import ClipboardItem, ContentType
 from ..query_parser import Filter, Op, QueryParseError, QuerySpec, parse as parse_query
 from .clipboard_dao import ClipboardDAO
 
@@ -126,6 +126,9 @@ class ClipboardQuery:
         page_size: int = 10,
         starred_only: bool = False,
         space_id: Optional[str] = None,
+        *,
+        content_type: Optional[ContentType] = None,
+        tag_id: Optional[str] = None,
     ) -> Tuple[List[ClipboardItem], int]:
         """旧关键词搜索契约：解析 keyword -> QuerySpec 后委托给 search()。
 
@@ -139,6 +142,11 @@ class ClipboardQuery:
             # 降级为普通字面关键词搜索，避免列表清空报“加载失败”。
             raw = (keyword or "").strip()
             spec = QuerySpec(keywords=[raw] if raw else [])
+        # 界面筛选独立于输入框，搜索语法未输入完整时也要保留。
+        if content_type is not None:
+            spec.filters.insert(0, Filter(key="is", op=Op.EQ, value=content_type.value))
+        if tag_id:
+            spec.filters.append(Filter(key="tag_id", op=Op.EQ, value=tag_id))
         if starred_only:
             spec.filters.append(Filter(key="is", op=Op.EQ, value="starred"))
         # 旧契约里 page 是 0-based；search() 内部兼容 0/1-based
@@ -222,6 +230,9 @@ class ClipboardQuery:
             if key == "from":
                 op = "=" if not f.negate else "!="
                 clauses.append(f"source_app {op} ?")
+                params.append(f.value)
+            elif key == "tag_id":
+                clauses.append("id IN (SELECT item_id FROM clipboard_tags WHERE tag_id = ?)")
                 params.append(f.value)
             elif key == "tag":
                 # tag 名关联 tag_definitions -> clipboard_tags

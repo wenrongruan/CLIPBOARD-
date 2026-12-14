@@ -47,6 +47,7 @@ class _SyncWorker(QObject):
     _META_IMAGE_RETRIES_KEY = "cloud_sync_image_retries"
     _IMAGE_RETRY_BASE_SEC = 5.0
     _IMAGE_RETRY_MAX_SEC = 300.0
+    _IMAGE_PAGE_BUDGET_SEC = 2.0
 
     def __init__(self, cloud_api: CloudAPIClient, repository: ClipboardRepository):
         super().__init__()
@@ -96,6 +97,7 @@ class _SyncWorker(QObject):
             parsed_items = []
             skipped_server_ids = []
             deferred_server_ids = []
+            image_deadline = time.monotonic() + self._IMAGE_PAGE_BUDGET_SEC
             for item_data in items_data:
                 server_id = item_data.get("id", 0)
                 existing = existing_map.get(item_data.get("content_hash", ""))
@@ -108,7 +110,11 @@ class _SyncWorker(QObject):
                     continue
                 waiting_for_upload = is_image and item_data.get("has_image") is False
                 already_deferred = is_image and retry_key in self._image_retries and not has_local_image
-                if waiting_for_upload or already_deferred:
+                # 大批历史图片逐张下载会卡住整页和后续的新记录。已发出的请求
+                # 仍正常完成，其余图片交给独立队列，优先让增量同步追上最新页。
+                defer_download = (is_image and not has_local_image
+                                  and time.monotonic() >= image_deadline)
+                if waiting_for_upload or already_deferred or defer_download:
                     item = None
                 else:
                     item = self._server_item_to_local(
@@ -119,7 +125,7 @@ class _SyncWorker(QObject):
                         # 下载失败与尚未上传的图片进入持久重试队列，不阻塞后续分页。
                         self._defer_image(
                             space_key, item_data,
-                            attempted=not waiting_for_upload and not already_deferred,
+                            attempted=not (waiting_for_upload or already_deferred or defer_download),
                             local_id=existing.id if existing else None,
                         )
                         if waiting_for_upload and has_local_image and existing.cloud_id:
@@ -240,6 +246,21 @@ class _SyncWorker(QObject):
             logger.error(f"云端同步检查失败 (space={space_key}): {e}")
             self.pull_error.emit(space_key, str(e), 0)
 
+    def _prepare_upload_batch(self, batch):
+        """重复复制事件可能只带缩略图，上传前在工作线程补读原图。"""
+        ready = []
+        for item in batch:
+            if isinstance(item, ImageClipboardItem) and not item.image_data:
+                full = self.repository.get_item_by_id(item.id) if item.id else None
+                if (not isinstance(full, ImageClipboardItem) or not full.image_data
+                        or full.content_hash != item.content_hash
+                        or (full.space_id or None) != (item.space_id or None)):
+                    logger.warning("跳过缺少原图或已变更的图片 (id=%s)", item.id)
+                    continue
+                item = full
+            ready.append(item)
+        return ready
+
     @Slot(object, list)
     def do_push(self, space_key, batch: list):
         """将本地条目推送到云端（在工作线程中执行）
@@ -247,6 +268,10 @@ class _SyncWorker(QObject):
         batch 内的条目已按同一 space 分组，space_key 会作为 item.space_id 透传。
         """
         try:
+            batch = self._prepare_upload_batch(batch)
+            if not batch:
+                self.push_done.emit(space_key, 0)
+                return
             # 转换为上传格式(根据子类决定 text_content 字段)
             upload_items = []
             image_items = []
@@ -286,7 +311,7 @@ class _SyncWorker(QObject):
                     if tag_names:
                         item_dict["tags"] = tag_names
                 upload_items.append(item_dict)
-                if isinstance(item, ImageClipboardItem) and item.image_data:
+                if isinstance(item, ImageClipboardItem):
                     image_items.append(item)
 
             server_items = self.cloud_api.upload_items(upload_items)
@@ -300,13 +325,11 @@ class _SyncWorker(QObject):
                     if h and sid and response_space == space_key:
                         hash_to_server_id[h] = sid
 
-            image_hashes = {item.content_hash for item in image_items}
             text_cloud_id_pairs = [
                 (item.id, hash_to_server_id[item.content_hash])
                 for item in batch
-                if item.id
+                if isinstance(item, TextClipboardItem) and item.id
                 and item.content_hash in hash_to_server_id
-                and item.content_hash not in image_hashes
             ]
             # 先回填文本条目 cloud_id，避免后续单张图片上传失败导致已成功的文本条目整批重传
             if text_cloud_id_pairs:
@@ -416,7 +439,6 @@ class _SyncWorker(QObject):
     # 仅无效元数据采用次数上限；图片下载失败使用独立的持久退避队列。
     _MAX_IMAGE_RETRY = 5
     _MAX_IMAGE_RETRY_QUEUE = 500
-    _MAX_IMAGE_RETRY_ATTEMPTS = 12
 
     def _ensure_image_retries_loaded(self):
         if self._image_retries_loaded:
@@ -447,9 +469,7 @@ class _SyncWorker(QObject):
                 dirty = True
                 continue
             attempts = max(0, int(entry.get("attempts") or 0))
-            if attempts >= self._MAX_IMAGE_RETRY_ATTEMPTS:
-                dirty = True
-                continue
+            # 分页游标已越过这些记录，重启时必须保留，重试间隔由退避上限控制。
             entry["attempts"] = attempts
             entry["next_attempt_at"] = min(
                 float(entry.get("next_attempt_at") or now), now + self._IMAGE_RETRY_MAX_SEC,
@@ -462,10 +482,8 @@ class _SyncWorker(QObject):
             dirty = True
         self._image_retries_loaded = True
         if dirty:
-            try:
-                self._save_image_retries()
-            except Exception:
-                pass
+            self._image_retries_dirty = True
+            self._persist_image_retries()
 
     def _defer_image(self, space_key, data: dict, *, attempted: bool, local_id=None):
         # 签名链接会过期，重试时重新取链接；持久队列只保存必要元数据。
@@ -533,7 +551,11 @@ class _SyncWorker(QObject):
                    if entry["next_attempt_at"] <= now]
             if not due:
                 return
-            (space_key, server_id), entry = min(due, key=lambda pair: pair[1]["next_attempt_at"])
+            # 先处理尚未尝试过的新图，避免长时间不可用的旧链接占满补拉机会。
+            (space_key, server_id), entry = min(due, key=lambda pair: (
+                pair[1]["attempts"] > 0,
+                -pair[0][1] if not pair[1]["attempts"] else pair[1]["next_attempt_at"],
+            ))
             active_key = (space_key, server_id)
             metadata = dict(entry["item"])
             content_hash = metadata["content_hash"]
@@ -738,8 +760,7 @@ class _SyncWorker(QObject):
     def _upload_image_for_item(self, item: ImageClipboardItem, server_id: int):
         """上传图片到云端（仅对 ImageClipboardItem 调用，调用方已做类型过滤）"""
         if not item.image_data:
-            return
-        from core.cloud_api import CloudAPIError
+            raise CloudAPIError(f"缺少待上传的原图 (id={item.id})", 0)
         try:
             from utils.image_utils import compress_for_cloud
             compressed = compress_for_cloud(item.image_data)
@@ -758,7 +779,7 @@ class _SyncWorker(QObject):
         确保收藏条目一定存在于云端，配额管理由服务端负责。
         """
         try:
-            unsynced = self.repository.get_starred_unsynced()
+            unsynced = self._prepare_upload_batch(self.repository.get_starred_unsynced())
             if not unsynced:
                 return
 
@@ -799,7 +820,7 @@ class _SyncWorker(QObject):
                         if tag_names:
                             item_dict["tags"] = tag_names
                     upload_items.append(item_dict)
-                    if isinstance(item, ImageClipboardItem) and item.image_data:
+                    if isinstance(item, ImageClipboardItem):
                         image_items.append(item)
 
                 server_items = self.cloud_api.upload_items(upload_items)
@@ -811,13 +832,11 @@ class _SyncWorker(QObject):
                     if h and sid and response_space == space_key:
                         hash_to_server_id[h] = sid
 
-                image_hashes = {item.content_hash for item in image_items}
                 text_pairs = [
                     (item.id, hash_to_server_id[item.content_hash])
                     for item in group
-                    if item.id
+                    if isinstance(item, TextClipboardItem) and item.id
                     and item.content_hash in hash_to_server_id
-                    and item.content_hash not in image_hashes
                 ]
                 if text_pairs:
                     self.repository.set_cloud_ids_bulk(text_pairs)
@@ -1285,8 +1304,7 @@ class CloudSyncService(QObject):
         self._trigger_pull.emit(space_key, cursor)
 
     def _retry_images(self):
-        if (self._state != CloudSyncState.RUNNING or self._image_retry_inflight
-                or self._pushing_spaces):
+        if self._state != CloudSyncState.RUNNING or self._image_retry_inflight:
             return
         self._image_retry_inflight = True
         self._trigger_image_retry.emit()

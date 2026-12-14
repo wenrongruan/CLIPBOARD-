@@ -123,7 +123,7 @@ class SyncClient:
         if not self._http._validate_storage_url(url, self._http._ALLOWED_DOWNLOAD_DOMAINS):
             return None
         try:
-            with self._http._client.stream("GET", url, timeout=30.0, follow_redirects=False) as resp:
+            with self._http.connection() as client, client.stream("GET", url, timeout=30.0, follow_redirects=False) as resp:
                 if resp.status_code == 200:
                     ct = (resp.headers.get("Content-Type", "") or "").split(";")[0].strip().lower()
                     if not ct.startswith("image/") and ct != "application/octet-stream":

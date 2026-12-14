@@ -55,6 +55,31 @@ class TestDatabaseManager:
     def test_check_connection(self, db):
         assert db.check_connection() is True
 
+    def test_qt_sync_callbacks_release_connections(self, db):
+        from PySide6.QtCore import QMetaObject, QObject, QThread, Qt, Slot
+
+        counts = []
+
+        class Reader(QObject):
+            @Slot()
+            def read(self):
+                with db.get_connection() as conn:
+                    conn.execute("SELECT 1")
+                    counts.append(len(db._all_conns))
+
+        reader = Reader()
+        thread = QThread()
+        reader.moveToThread(thread)
+        thread.start()
+        try:
+            for _ in range(20):
+                QMetaObject.invokeMethod(reader, "read", Qt.BlockingQueuedConnection)
+        finally:
+            thread.quit()
+            assert thread.wait(3000)
+        assert counts == [2] * 20  # 主线程 + 当前回调
+        assert len(db._all_conns) == 1
+
     def test_close_and_reconnect(self, db):
         db.close()
         # 关闭后重新获取连接应自动重建

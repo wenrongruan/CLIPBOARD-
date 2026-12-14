@@ -417,6 +417,18 @@ _LIBRARY_COPY = {
 for _language, _copy in _LIBRARY_COPY.items():
     STRINGS[_language].update(zip(_LIBRARY_KEYS, _copy))
 
+for _language, _labels in {
+    "zh_CN": ("全部", "文本", "图片"),
+    "en_US": ("All", "Text", "Images"),
+    "ja_JP": ("すべて", "テキスト", "画像"),
+    "ko_KR": ("전체", "텍스트", "이미지"),
+    "es_ES": ("Todo", "Texto", "Imágenes"),
+    "fr_FR": ("Tout", "Texte", "Images"),
+    "de_DE": ("Alle", "Text", "Bilder"),
+    "ru_RU": ("Все", "Текст", "Изображения"),
+}.items():
+    STRINGS[_language].update(zip(("filter_all", "filter_text", "filter_image"), _labels))
+
 for _language, _clear in {
     "zh_CN": "清空搜索", "en_US": "Clear search", "ja_JP": "検索をクリア",
     "ko_KR": "검색 지우기", "es_ES": "Borrar búsqueda", "fr_FR": "Effacer la recherche",

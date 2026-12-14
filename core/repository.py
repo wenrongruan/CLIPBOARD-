@@ -16,7 +16,7 @@ from .base_database import AbstractDatabaseManager
 from .db.clipboard_dao import ClipboardDAO, _INTEGRITY_ERRORS  # noqa: F401 — _INTEGRITY_ERRORS 保留以兼容历史外部 import
 from .db.clipboard_query import ClipboardQuery
 from .db.sync_state_dao import SyncStateDAO
-from .models import ClipboardItem
+from .models import ClipboardItem, ContentType
 from .query_parser import QuerySpec
 
 logger = logging.getLogger(__name__)
@@ -150,6 +150,9 @@ class ClipboardRepository:
         page_size: int = 10,
         starred_only: bool = False,
         space_id: Optional[str] = None,
+        *,
+        content_type: Optional[ContentType] = None,
+        tag_id: Optional[str] = None,
     ) -> Tuple[List[ClipboardItem], int]:
         return self._query.search_by_keyword(
             keyword,
@@ -157,6 +160,8 @@ class ClipboardRepository:
             page_size=page_size,
             starred_only=starred_only,
             space_id=space_id,
+            content_type=content_type,
+            tag_id=tag_id,
         )
 
     def search(

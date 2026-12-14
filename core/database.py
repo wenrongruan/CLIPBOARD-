@@ -14,6 +14,10 @@ from .base_database import AbstractDatabaseManager
 logger = logging.getLogger(__name__)
 
 
+class _ConnectionLifetime:
+    """由 thread-local 独占，随对应 Python 线程状态一起释放。"""
+
+
 class DatabaseManager(AbstractDatabaseManager):
     SCHEMA_VERSION = 5
 
@@ -429,7 +433,10 @@ class DatabaseManager(AbstractDatabaseManager):
                 except Exception:
                     pass
 
-        weakref.finalize(threading.current_thread(), _cleanup_conn)
+        # Qt 在同一原生线程上反复创建和销毁 Python 线程状态，
+        # current_thread() 却一直是同一个 DummyThread，不能用于回收连接。
+        self._tls.lifetime = _ConnectionLifetime()
+        weakref.finalize(self._tls.lifetime, _cleanup_conn)
         return new_conn
 
     def _finalize_thread_conn(self, conn: sqlite3.Connection) -> None:
@@ -438,7 +445,7 @@ class DatabaseManager(AbstractDatabaseManager):
             try:
                 self._all_conns.remove(conn)
             except ValueError:
-                pass
+                return  # close() 已接管
         try:
             conn.close()
         except Exception:

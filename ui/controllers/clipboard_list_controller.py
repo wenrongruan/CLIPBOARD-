@@ -9,7 +9,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QListWidgetItem, QMessageBox
 
 from core import analytics
-from core.models import ClipboardItem
+from core.models import ClipboardItem, ContentType
 from config import PAGE_SIZE, PRICING_URL
 from i18n import t
 
@@ -41,6 +41,7 @@ class ClipboardListController(QObject):
         self._page_size = PAGE_SIZE
         self._search_query = ""
         self._starred_only = False
+        self._content_type: Optional[ContentType] = None
         self._items: List[ClipboardItem] = []
         self._current_space_id: Optional[str] = None
         self._current_tag_id: Optional[str] = None
@@ -68,42 +69,28 @@ class ClipboardListController(QObject):
 
     # ========== 加载 / 渲染 ==========
 
-    def load_items(self):
+    def load_items(self, *, reset_scroll=False):
         try:
-            if self._search_query:
-                # search() 的 space_id 语义：None=仅个人空间(space_id IS NULL)，
-                # ""=不过滤。而本 controller 里 _current_space_id=None 表示
-                # "未选择特定空间，显示全部"（与 get_items 路径一致），所以这里
-                # 要把 None 翻译成 "" 才能让搜索覆盖所有空间。
-                search_space_id = (
-                    "" if self._current_space_id is None else self._current_space_id
-                )
+            # 控制器的 None 表示所有空间，仓库用空字符串表达相同含义。
+            space_id = self._current_space_id or ""
+            if self._search_query or self._current_tag_id or self._content_type:
                 items, total = self.repository.search_by_keyword(
                     self._search_query, self._current_page, self._page_size,
                     starred_only=self._starred_only,
-                    space_id=search_space_id,
+                    space_id=space_id,
+                    content_type=self._content_type,
+                    tag_id=self._current_tag_id,
                 )
-            elif self._current_tag_id:
-                items = self.repository.get_items_by_tag(
-                    self._current_tag_id,
-                    page=self._current_page + 1,
-                    page_size=self._page_size,
-                )
-                total = len(items)
             else:
-                # _current_space_id 语义：None = 显示全部空间；具体值 = 过滤到该空间。
-                # get_items 的 space_id 语义：None = 仅个人空间(IS NULL)；"" = 全部空间。
-                # 因此 controller 的 None 必须翻译为 ""，具体值原样透传。
-                get_space_id = "" if self._current_space_id is None else self._current_space_id
                 items, total = self.repository.get_items(
                     self._current_page, self._page_size,
                     starred_only=self._starred_only,
-                    space_id=get_space_id,
+                    space_id=space_id,
                 )
 
             self._items = items
             self._total_pages = max(1, (total + self._page_size - 1) // self._page_size)
-            self.update_list()
+            self.update_list(reset_scroll=reset_scroll)
             self.update_pagination()
             self._load_error_notified = False
         except Exception as e:
@@ -141,6 +128,7 @@ class ClipboardListController(QObject):
         widget.image_url_clicked.connect(self.image_url_copy_requested)
 
         list_item = QListWidgetItem()
+        list_item.setData(Qt.UserRole, item.id)
         hint = widget.sizeHint()
         if widget.hasHeightForWidth():
             target_w = self._target_row_width(hint.width())
@@ -163,11 +151,46 @@ class ClipboardListController(QObject):
             vw = 0
         return vw if vw > 50 else max(fallback, 400)
 
+    def _capture_scroll(self):
+        """记住首个可见条目和裁切量。新记录插到顶部时，原行号会变。"""
+        lw = self._parent.list_widget
+        value = lw.verticalScrollBar().value()
+        if not value:
+            return None
+        for i in range(lw.count()):
+            row = lw.item(i)
+            rect = lw.visualItemRect(row)
+            if rect.bottom() >= 0:
+                return value, row.data(Qt.UserRole), rect.top()
+        return value, None, 0
+
+    def _restore_scroll(self, position):
+        lw = self._parent.list_widget
+        bar = lw.verticalScrollBar()
+        if position is None:
+            bar.setValue(0)
+            return
+        # clear 后滚动范围尚未更新。同步布局，避免延时回调盖掉用户后续滚动。
+        lw.doItemsLayout()
+        value, item_id, top = position
+        # 重新复制可能把正在看的条目置顶，此时也保留原滚动值。
+        for i in range(1, lw.count()):
+            row = lw.item(i)
+            if item_id is not None and row.data(Qt.UserRole) == item_id:
+                if lw.verticalScrollMode() == lw.ScrollMode.ScrollPerPixel:
+                    value = bar.value() + lw.visualItemRect(row).top() - top
+                else:
+                    value = i
+                break
+        # 条目已删除或移出当前页时，保留原进度，由 Qt 限制在有效范围内。
+        bar.setValue(value)
+
     def refresh_row_sizes(self):
         """list 宽度变化时按真实宽度重算各行高度,避免文字裁切。"""
         lw = getattr(self._parent, "list_widget", None)
         if lw is None:
             return
+        position = self._capture_scroll()
         target_w = self._target_row_width(lw.viewport().width() or 600)
         for i in range(lw.count()):
             li = lw.item(i)
@@ -179,6 +202,7 @@ class ClipboardListController(QObject):
                 min_h = ClipboardItemWidget.MIN_H_IMAGE if w.item.is_image else ClipboardItemWidget.MIN_H_TEXT
                 cur_w = li.sizeHint().width()
                 li.setSizeHint(QSize(cur_w, max(h, min_h)))
+        self._restore_scroll(position)
 
     def _install_resize_filter(self):
         if self._resize_filter_installed:
@@ -203,14 +227,16 @@ class ClipboardListController(QObject):
                 pass
         return super().eventFilter(obj, event)
 
-    def update_list(self):
+    def update_list(self, *, reset_scroll=False):
         list_widget = self._parent.list_widget
         self._install_resize_filter()
+        position = None if reset_scroll else self._capture_scroll()
         list_widget.clear()
         for item in self._items:
             list_item, widget = self.make_list_item(item)
             list_widget.addItem(list_item)
             list_widget.setItemWidget(list_item, widget)
+        self._restore_scroll(position)
         self._update_empty_state()
         if getattr(self._parent, "timeline_view", None) is not None:
             self._parent.timeline_view.set_items(self._items)
@@ -218,6 +244,7 @@ class ClipboardListController(QObject):
     def prepend_item(self, item: ClipboardItem):
         """在列表顶部插入单个新条目，避免全量重建。"""
         list_widget = self._parent.list_widget
+        position = self._capture_scroll()
         if item.id is not None:
             for idx, existing in enumerate(self._items):
                 if existing.id == item.id:
@@ -235,12 +262,13 @@ class ClipboardListController(QObject):
             self._remove_row(list_widget, list_widget.count() - 1)
             if len(self._items) > self._page_size:
                 self._items.pop()
+        self._restore_scroll(position)
 
     def _update_empty_state(self):
         empty = getattr(self._parent, "empty_state", None)
         if empty is None:
             return
-        filtered = bool(self._search_query or self._current_tag_id or self._starred_only)
+        filtered = bool(self._search_query or self._current_tag_id or self._starred_only or self._content_type)
         self._parent.empty_title.setText(t("empty_filter_title" if filtered else "empty_history_title"))
         self._parent.empty_description.setText(t("empty_filter_description" if filtered else "empty_history_description"))
         empty.setVisible(not self._items)
@@ -270,7 +298,7 @@ class ClipboardListController(QObject):
     def on_item_added(self, item: ClipboardItem):
         if (self._current_page == 0 and not self._search_query
                 and not self._starred_only and not self._current_tag_id
-                and self._current_space_id is None):
+                and self._current_space_id is None and self._content_type is None):
             self.prepend_item(item)
             timeline = getattr(self._parent, "timeline_view", None)
             if self._view_mode == "timeline" and timeline is not None:
@@ -319,6 +347,7 @@ class ClipboardListController(QObject):
         if not changed_idx:
             return
 
+        position = self._capture_scroll()
         for idx in changed_idx:
             li = list_widget.item(idx)
             if li is None:
@@ -336,6 +365,7 @@ class ClipboardListController(QObject):
                 h = new_widget.heightForWidth(target_w) + ClipboardItemWidget.ROW_EXTRA
                 min_h = ClipboardItemWidget.MIN_H_IMAGE if self._items[idx].is_image else ClipboardItemWidget.MIN_H_TEXT
                 li.setSizeHint(QSize(li.sizeHint().width(), max(h, min_h)))
+        self._restore_scroll(position)
 
     def on_new_items(self, items: List[ClipboardItem]):
         # 来自其他设备的新记录
@@ -356,7 +386,15 @@ class ClipboardListController(QObject):
     def do_search(self):
         self._search_query = self._parent.search_input.text().strip()
         self._current_page = 0
-        self.load_items()
+        self.load_items(reset_scroll=True)
+
+    def set_content_type(self, content_type: Optional[ContentType]):
+        if content_type == self._content_type:
+            return
+        self._content_type = content_type
+        # 切换类型时立即应用尚在防抖中的搜索词，只刷新一次。
+        self._search_timer.stop()
+        self.do_search()
 
     def show_search_help(self):
         QMessageBox.information(
@@ -385,19 +423,19 @@ class ClipboardListController(QObject):
     def prev_page(self):
         if self._current_page > 0:
             self._current_page -= 1
-            self.load_items()
+            self.load_items(reset_scroll=True)
 
     def next_page(self):
         if self._current_page < self._total_pages - 1:
             self._current_page += 1
-            self.load_items()
+            self.load_items(reset_scroll=True)
 
     def toggle_starred_filter(self):
         self._starred_only = not self._starred_only
         self._parent.star_filter_btn.setChecked(self._starred_only)
         self._parent.star_filter_btn.setIcon(icon("star", "accent" if self._starred_only else "secondary", self._starred_only))
         self._current_page = 0
-        self.load_items()
+        self.load_items(reset_scroll=True)
 
     # ========== 视图 / 侧栏 ==========
 
@@ -420,6 +458,8 @@ class ClipboardListController(QObject):
 
     def on_sidebar_space_changed(self, space_id):
         self._current_space_id = space_id
+        # 侧栏切换空间时会静默选中「全部记录」，同步清掉旧空间的标签。
+        self._current_tag_id = None
         space_service = self.ctx.space_service if self.ctx is not None else self._parent.space_service
         if space_service is not None:
             try:
@@ -427,12 +467,12 @@ class ClipboardListController(QObject):
             except Exception as exc:
                 logger.debug(f"set_current_space 失败: {exc}")
         self._current_page = 0
-        self.load_items()
+        self.load_items(reset_scroll=True)
 
     def on_sidebar_tag_changed(self, tag_id):
         self._current_tag_id = tag_id
         self._current_page = 0
-        self.load_items()
+        self.load_items(reset_scroll=True)
 
     def on_sidebar_create_space(self):
         sidebar = getattr(self._parent, "sidebar", None)

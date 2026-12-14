@@ -24,11 +24,13 @@ import stat
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, urlparse
+from urllib.request import getproxies
 
 import httpx
 
@@ -146,6 +148,8 @@ class HttpClient:
     FILE_MULTIPART_THRESHOLD = 32 * (1 << 20)
     FILE_PART_SIZE = 16 * (1 << 20)
 
+    _PROXY_CHECK_INTERVAL = 15.0
+
     def __init__(self, base_url: str):
         self._base_url = base_url.rstrip("/")
         self._access_token: Optional[str] = None
@@ -160,7 +164,50 @@ class HttpClient:
         # 共用本 HttpClient，access token 到期时会集体撞 401 并发刷新。无锁时第二个
         # 线程拿已被消费的旧 token 撞 401 会误清登录态 → 用户"自动掉线"。
         self._refresh_lock = threading.Lock()
-        self._client = httpx.Client(base_url=self._base_url, timeout=_DEFAULT_TIMEOUT, verify=True)
+        self._connection_lock = threading.Lock()
+        self._active_requests = {}
+        self._proxies = getproxies()
+        self._next_proxy_check = time.monotonic() + self._PROXY_CHECK_INTERVAL
+        self._client = self._new_client()
+
+    def _new_client(self):
+        return httpx.Client(base_url=self._base_url, timeout=_DEFAULT_TIMEOUT, verify=True)
+
+    @staticmethod
+    def _close_client(client):
+        try:
+            client.close()
+        except Exception:
+            logger.debug("关闭云端连接失败", exc_info=True)
+
+    @contextmanager
+    def connection(self):
+        """httpx 只在构造时读取系统代理。切换网络时换池，旧池等在途传输结束再关。"""
+        with self._connection_lock:
+            if self._client is None:
+                raise CloudAPIError("云端连接已关闭")
+            now = time.monotonic()
+            if now >= self._next_proxy_check:
+                self._next_proxy_check = now + self._PROXY_CHECK_INTERVAL
+                proxies = getproxies()
+                if proxies != self._proxies:
+                    old = self._client
+                    self._client = self._new_client()
+                    self._proxies = proxies
+                    if old not in self._active_requests:
+                        self._close_client(old)
+                    logger.info("系统代理已变更，已更新云端连接")
+            client = self._client
+            self._active_requests[client] = self._active_requests.get(client, 0) + 1
+        try:
+            yield client
+        finally:
+            with self._connection_lock:
+                self._active_requests[client] -= 1
+                if not self._active_requests[client]:
+                    del self._active_requests[client]
+                    if client is not self._client:
+                        self._close_client(client)
 
     @property
     def base_url(self) -> str:
@@ -429,27 +476,26 @@ class HttpClient:
         if auth_required and sent_token:
             headers["Authorization"] = f"Bearer {sent_token}"
 
-        try:
-            response = self._client.request(method, path, headers=headers, **kwargs)
-        except httpx.TimeoutException:
-            raise CloudAPIError("请求超时，请检查网络连接")
-        except httpx.ConnectError:
-            raise CloudAPIError("无法连接到云端服务器，请检查网络")
-        except httpx.HTTPError as e:
-            raise CloudAPIError(f"网络请求失败: {e}")
+        def send():
+            try:
+                with self.connection() as client:
+                    return client.request(method, path, headers=headers, **kwargs)
+            except httpx.TimeoutException:
+                raise CloudAPIError("请求超时，请检查网络连接")
+            except httpx.ConnectError:
+                raise CloudAPIError("无法连接到云端服务器，请检查网络")
+            except httpx.HTTPError as e:
+                raise CloudAPIError(f"网络请求失败: {e}")
 
-        # 401 自动刷新 token 重试
-        if response.status_code == 401 and auth_required and self._refresh_token_str and self._should_retry_on_401(method, path):
+        response = send()
+        if (response.status_code == 401 and auth_required and self._refresh_token_str
+                and self._should_retry_on_401(method, path)):
             if self.refresh_token(expected_token=sent_token):
                 headers["Authorization"] = f"Bearer {self._access_token}"
-                try:
-                    response = self._client.request(method, path, headers=headers, **kwargs)
-                except httpx.TimeoutException:
-                    raise CloudAPIError("请求超时，请检查网络连接")
-                except httpx.ConnectError:
-                    raise CloudAPIError("无法连接到云端服务器，请检查网络")
-                except httpx.HTTPError as e:
-                    raise CloudAPIError(f"网络请求失败: {e}")
+                response = send()
+            elif self._refresh_token_str:
+                # 续期超时、限流或 5xx 时凭据仍在。透传原请求的 401 会让同步永久停轮询。
+                raise CloudAPIError("登录续期暂时失败，请稍后重试")
 
         # 处理错误响应
         if response.status_code >= 400:
@@ -511,11 +557,12 @@ class HttpClient:
                 return False
 
             try:
-                response = self._client.post(
-                    "/api/v1/auth/refresh",
-                    json={"refresh_token": refresh_str, "device_id": settings().device_id},
-                    timeout=15.0,
-                )
+                with self.connection() as client:
+                    response = client.post(
+                        "/api/v1/auth/refresh",
+                        json={"refresh_token": refresh_str, "device_id": settings().device_id},
+                        timeout=15.0,
+                    )
             except httpx.HTTPError as e:
                 logger.warning(f"Token 刷新网络失败（保留本地 token 待下次重试）: {e}")
                 return False
@@ -537,7 +584,9 @@ class HttpClient:
                 except ValueError as e:
                     logger.warning(f"Token 刷新响应解析失败: {e}")
                     return False
-                new_access = data.get("token") or data.get("access_token") or self._access_token
+                if not isinstance(data, dict):
+                    return False
+                new_access = data.get("token") or data.get("access_token")
                 new_refresh = data.get("refresh_token") or self._refresh_token_str
                 if not new_access:
                     logger.warning("Token 刷新响应缺少有效 access_token")
@@ -601,7 +650,9 @@ class HttpClient:
 
     def close(self):
         """关闭 HTTP 客户端"""
-        try:
-            self._client.close()
-        except Exception:
-            pass
+        with self._connection_lock:
+            if self._client is None:
+                return
+            client, self._client = self._client, None
+            if client not in self._active_requests:
+                self._close_client(client)

@@ -11,7 +11,7 @@ from PySide6.QtCore import QCoreApplication
 import core.cloud_sync_service as sync_module
 from core.cloud_sync_service import CloudSyncService, CloudSyncState, _SyncWorker
 from core.database import DatabaseManager
-from core.models import ImageClipboardItem
+from core.models import ImageClipboardItem, TextClipboardItem
 from core.repository import ClipboardRepository
 
 
@@ -83,6 +83,66 @@ def next_retry(worker, clock, key=(None, 77)):
 def assert_image_unavailable(repo, server_id):
     item = repo.get_by_cloud_id(server_id)
     assert item is None or not item.image_data
+
+
+@pytest.mark.parametrize("starred", [False, True])
+def test_missing_image_bytes_never_confirmed_as_text(repo, starred):
+    image_id = repo.add_item(ImageClipboardItem(content_hash="empty", is_starred=starred))
+    text_id = repo.add_item(TextClipboardItem(
+        content_hash="text", text_content="hello", is_starred=starred,
+    ))
+    worker, api, _ = make_worker(repo, [])
+    api.upload_items.return_value = [
+        {"id": 77, "content_hash": "empty"}, {"id": 78, "content_hash": "text"},
+    ]
+    if starred:
+        worker.do_starred_sync()
+    else:
+        worker.do_push(None, repo.get_unsynced_items())
+    api.upload_image.assert_not_called()
+    assert repo.get_item_by_id(text_id).cloud_id == 78
+    assert repo.get_item_by_id(image_id).cloud_id is None
+    assert [row["content_type"] for row in api.upload_items.call_args.args[0]] == ["text"]
+
+
+def test_restart_after_long_outage_still_recovers_images(repo, clock, image_bytes):
+    worker, _, errors = make_worker(repo, [remote_image()])
+    worker.do_pull(None, 0)
+    assert not errors
+    for _ in range(12):
+        next_retry(worker, clock)
+    clock.advance_to(worker._image_retries[(None, 77)]["next_attempt_at"])
+    restarted, api, _ = make_worker(repo, [])
+    api.download_image.return_value = image_bytes
+    restarted.do_retry_images()
+    assert repo.get_by_cloud_id(77).image_data == image_bytes
+    assert not json.loads(repo.get_meta(worker._META_IMAGE_RETRIES_KEY))
+
+
+def test_slow_page_does_not_block_newest_image_behind_old_downloads(
+    repo, clock, image_bytes, monkeypatch,
+):
+    rows = [remote_image(n, content_hash=f"photo-{n}") for n in range(1, 5)]
+    rows.append({"id": 5, "content_type": "text", "text_content": "latest",
+                 "content_hash": "text", "created_at": 5})
+    worker, api, errors = make_worker(repo, rows)
+    monkeypatch.setattr(sync_module.time, "monotonic", lambda: clock.now)
+
+    def slow_download(_server_id):
+        clock.advance_to(clock.now + worker._IMAGE_PAGE_BUDGET_SEC + 1)
+        return None
+
+    api.download_image.side_effect = slow_download
+    worker.do_pull(None, 0)
+    assert not errors
+    api.download_image.assert_called_once_with(1)
+    assert repo.get_by_cloud_id(5).text_content == "latest"
+    assert len(json.loads(repo.get_meta(worker._META_IMAGE_RETRIES_KEY))) == 4
+    api.download_image.side_effect = None
+    api.download_image.return_value = image_bytes
+    next_retry(worker, clock, (None, 4))
+    assert repo.get_by_cloud_id(4).image_data == image_bytes
+    assert len(worker._image_retries) == 3
 
 
 @pytest.mark.parametrize("has_image", [False, True])

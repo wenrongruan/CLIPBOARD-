@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from PIL import Image
 from PySide6.QtCore import QCoreApplication
 
 from core.cloud_api import CloudAPIClient
@@ -14,6 +15,7 @@ from core.cloud_sync_service import CloudSyncService, CloudSyncState, _SyncWorke
 from core.database import DatabaseManager
 from core.models import ImageClipboardItem, TextClipboardItem
 from core.repository import ClipboardRepository
+from utils.image_utils import get_image_size, image_to_bytes
 
 
 def wait_until(predicate, timeout=1.0):
@@ -265,6 +267,7 @@ def test_sync_image_url_keeps_storage_domain_validation():
 class MemoryCloud:
     def __init__(self):
         self.rows = []
+        self.images = {}
         self.calls = []
         self.uploaded_at = None
         self.lock = threading.Lock()
@@ -277,10 +280,23 @@ class MemoryCloud:
                 saved = []
                 for row in json.loads(request.content)["items"]:
                     row = dict(row, id=len(self.rows) + 1)
+                    if row["content_type"] == "image":
+                        row["has_image"] = False
                     self.rows.append(row)
                     saved.append(row)
                 self.uploaded_at = time.monotonic()
                 payload = {"items": saved}
+            elif path.endswith("/image") and request.method == "POST":
+                server_id = int(path.split("/")[-2])
+                self.images[server_id] = request.content
+                self.rows[server_id - 1].update(
+                    has_image=True, image_url=f"https://storage.googleapis.com/{server_id}.jpg",
+                )
+                payload = {}
+            elif request.url.host == "storage.googleapis.com":
+                assert "Authorization" not in request.headers
+                data = self.images[int(path[1:].split(".")[0])]
+                return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=data)
             elif path == "/api/v1/clipboard/sync":
                 since = int(request.url.params["since_id"])
                 limit = int(request.url.params["limit"])
@@ -308,6 +324,45 @@ def connected_service(tmp_path, cloud, device):
     svc = CloudSyncService(repo, client)
     svc._worker._device_id = device
     return svc, repo, client, db
+
+
+def test_windows_image_burst_arrives_on_mac_even_for_thumbnail_only_events(tmp_path):
+    cloud = MemoryCloud()
+    clients = [connected_service(tmp_path, cloud, device) for device in ("Windows", "Darwin")]
+    try:
+        sender, source, _, _ = clients[0]
+        receiver, dest, _, _ = clients[1]
+        for n in range(4):
+            with Image.new("RGBA", (1282, 752), (n * 50, 80, 15, 255)) as img:
+                source.add_item(ImageClipboardItem(
+                    image_data=image_to_bytes(img), content_hash=f"capture-{n}",
+                    device_id="Windows", device_name="pc (Windows)", created_at=n + 1,
+                ))
+        # 重复复制时监视器用 get_existing_hashes 查重，该查询不加载图片正文。
+        batch = list(source.get_existing_hashes(
+            [f"capture-{n}" for n in range(4)], space_scoped=True,
+        ).values())
+        assert len(batch) == 4 and all(not row.image_data for row in batch)
+        for row in batch:
+            sender.enqueue_upload(row)
+        sender.start()
+        wait_until(lambda: all(source.get_item_by_id(row.id).cloud_id for row in batch), timeout=3)
+        assert len(cloud.images) == 4
+        received = []
+        receiver.new_items_available.connect(received.extend)
+        receiver.start()
+        wait_until(lambda: len(received) == 4, timeout=3)
+        for row in batch:
+            server_id = source.get_item_by_id(row.id).cloud_id
+            saved = dest.get_by_cloud_id(server_id)
+            assert saved.content_hash == row.content_hash
+            assert saved.image_data == cloud.images[server_id] and saved.image_thumbnail
+            assert get_image_size(saved.image_data) == (1282, 752)
+    finally:
+        for svc, _, client, db in clients:
+            svc.stop()
+            client.close()
+            db.close()
 
 
 def test_two_clients_receive_copy_after_idle_within_poll_cap(tmp_path, record_property):

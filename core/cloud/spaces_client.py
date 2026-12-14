@@ -168,7 +168,8 @@ class SpacesClient:
         """
         tok = quote_path_segment(token, "token")
         try:
-            resp = self._http._client.get(f"/api/v1/share-links/view/{tok}")
+            with self._http.connection() as client:
+                resp = client.get(f"/api/v1/share-links/view/{tok}")
         except httpx.TimeoutException:
             raise CloudAPIError("请求超时，请检查网络连接")
         except httpx.ConnectError:
