@@ -149,17 +149,27 @@ class SyncStateDAO:
 
         return self.db.execute_read(operation)
 
-    def get_unsynced_items(self, limit: int = 20) -> List[ClipboardItem]:
-        """获取未同步到云端的条目（含完整图片数据），按最新排序，用于批量推送"""
+    def get_unsynced_items(
+        self, limit: int = 20, *, min_id: int = 0, personal_only: bool = False
+    ) -> List[ClipboardItem]:
+        """获取未同步到云端的条目，按最新排序，用于批量推送。
+
+        不含完整图片：主线程定时调用，原图由上传线程在推送前补读。
+        min_id（不含）与 personal_only 必须在 SQL 里过滤，否则不可上传的条目
+        会占满 limit 窗口，把后面真正要上传的条目一直挡住。
+        """
         def operation(conn) -> List[ClipboardItem]:
+            personal = " AND (space_id IS NULL OR space_id = '')" if personal_only else ""
+            # Why 写成 +id：裸的 id 范围会让 SQLite 改按主键扫全表再排序（2 万条约
+            # 30ms），而 idx_cloud_created 本身有序，凑够 limit 条即可停（约 0.1ms）。
             sql = f"""
-                SELECT {ClipboardDAO._SELECT_FIELDS}
+                SELECT {ClipboardDAO._SELECT_FIELDS_NO_IMAGE}
                 FROM clipboard_items
-                WHERE cloud_id IS NULL
+                WHERE cloud_id IS NULL AND +id > ?{personal}
                 ORDER BY created_at DESC
                 LIMIT ?
             """
-            rows = self.db.fetch_all(conn, sql, (limit,))
+            rows = self.db.fetch_all(conn, sql, (min_id, limit))
             return [ClipboardItem.from_db_row(row) for row in rows]
         return self.db.execute_read(operation)
 

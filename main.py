@@ -34,8 +34,6 @@ from core.screenshot_service import (
     FULL as SCREENSHOT_FULL,
     WINDOW as SCREENSHOT_WINDOW,
 )
-from core.sync_service import SyncService
-from core.plugin_manager import PluginManager
 from core.startup_metrics import StartupMetrics
 from ui.main_window import MainWindow
 
@@ -111,7 +109,6 @@ class ClipboardApplication(QApplication):
 def get_app_icon() -> QIcon:
     """获取应用图标"""
     # 尝试加载生成的图标
-    import os
     base_dir = os.path.dirname(os.path.abspath(__file__))
 
     # 优先使用 ICO 文件（Windows）或 PNG 文件
@@ -582,16 +579,7 @@ class ClipboardApp:
         漏掉 ctx.shutdown()。重复调用是安全的：shutdown() 内部 try/except 包裹了
         每一步，AppContext._instance 在第一次清理后被置 None，再次 current() 会 raise。
         """
-        try:
-            if getattr(self, "hotkey_listener", None):
-                self.hotkey_listener.stop()
-        except Exception:
-            pass
-        try:
-            if getattr(self, "screenshot_hotkey_listener", None):
-                self.screenshot_hotkey_listener.stop()
-        except Exception:
-            pass
+        self._stop_hotkey_listeners()
         try:
             if AppContext._instance is not None:
                 AppContext._instance.shutdown()
@@ -603,24 +591,21 @@ class ClipboardApp:
             pass
 
     def _atexit_persist_cloud_cursor(self):
-        """进程退出兜底：持久化云端同步游标。"""
+        self._persist_cursor_quietly("cloud_sync_service")
+
+    def _atexit_persist_file_cursor(self):
+        self._persist_cursor_quietly("file_sync_service")
+
+    def _persist_cursor_quietly(self, service_attr: str):
+        """进程退出兜底：持久化同步游标。"""
         try:
-            if getattr(self, "cloud_sync_service", None) is not None:
-                self.cloud_sync_service.persist_sync_cursor()
+            service = getattr(self, service_attr, None)
+            if service is not None:
+                service.persist_sync_cursor()
         except Exception:
             # atexit 阶段 logger 可能已关闭；尽力 debug 一次，失败就只能放弃
             try:
-                logger.debug("atexit persist cloud cursor failed", exc_info=True)
-            except Exception:
-                pass
-
-    def _atexit_persist_file_cursor(self):
-        try:
-            if getattr(self, "file_sync_service", None) is not None:
-                self.file_sync_service.persist_sync_cursor()
-        except Exception:
-            try:
-                logger.debug("atexit persist file cursor failed", exc_info=True)
+                logger.debug("atexit persist cursor failed: %s", service_attr, exc_info=True)
             except Exception:
                 pass
 
@@ -638,29 +623,13 @@ class ClipboardApp:
             message = health_reporter.format_summary(limit=3)
             if not message:
                 return
-            if not hasattr(self, "tray_icon") or self.tray_icon is None:
-                return
-            self.tray_icon.showMessage(
-                t("app_name"),
-                message,
-                QSystemTrayIcon.MessageIcon.Warning,
-                10000,
-            )
+            self._notify_tray(message, warning=True, timeout_ms=10000)
         except Exception:
             logger.debug("健康状态聚合提示发送失败", exc_info=True)
 
     def _on_runtime_health_warning(self, component: str, message: str):
         self._record_health_issue(component, "warning", message)
-        try:
-            if hasattr(self, "tray_icon") and self.tray_icon is not None:
-                self.tray_icon.showMessage(
-                    t("app_name"),
-                    message,
-                    QSystemTrayIcon.MessageIcon.Warning,
-                    8000,
-                )
-        except Exception:
-            logger.debug("运行时健康状态提示发送失败", exc_info=True)
+        self._notify_tray(message, warning=True, timeout_ms=8000)
 
     def _collect_mysql_fallback_health(self):
         """若 MySQL 初始化失败已降级到本地 SQLite，登记健康状态。"""
@@ -1027,7 +996,7 @@ class ClipboardApp:
         self._record_health_issue("screenshot", "warning", message)
         self._notify_tray(message, warning=True)
 
-    def _notify_tray(self, message: str, warning: bool = False):
+    def _notify_tray(self, message: str, warning: bool = False, timeout_ms: int = 5000):
         """托盘气泡提示。缺托盘（如 headless 测试）时静默跳过。"""
         try:
             icon = getattr(self, "tray_icon", None)
@@ -1039,7 +1008,7 @@ class ClipboardApp:
                 QSystemTrayIcon.MessageIcon.Warning
                 if warning
                 else QSystemTrayIcon.MessageIcon.Information,
-                5000,
+                timeout_ms,
             )
         except Exception:
             logger.debug("托盘提示发送失败", exc_info=True)
@@ -1082,16 +1051,36 @@ class ClipboardApp:
         self._refresh_optional_services_from_context()
         self.main_window.setEnabled(False)
         self.ctx.lan.stop()
-        for listener in (
-            getattr(self, "hotkey_listener", None),
-            getattr(self, "screenshot_hotkey_listener", None),
-        ):
+        self._stop_hotkey_listeners()
+        self._collect_shutdown_workers()
+        for executor in self._shutdown_executors:
+            executor.shutdown(wait=False, cancel_futures=True)
+        screenshot_service = getattr(self, "screenshot_service", None)
+        if screenshot_service is not None and hasattr(screenshot_service, "cancel"):
+            screenshot_service.cancel()
+        self.clipboard_monitor.stop()
+        self.sync_service.stop()
+        if self.cloud_sync_service:
+            self.cloud_sync_service.stop(timeout_ms=0)
+        if self.file_sync_service:
+            self.file_sync_service.stop(timeout_ms=0)
+        self._quit_drain_timer = QTimer(self.app)
+        self._quit_drain_timer.setInterval(50)
+        self._quit_drain_timer.timeout.connect(self._drain_quit)
+        self._quit_drain_timer.start()
+        self._drain_quit()
+
+    def _stop_hotkey_listeners(self):
+        for name in ("hotkey_listener", "screenshot_hotkey_listener"):
+            listener = getattr(self, name, None)
             if listener is not None:
                 try:
                     listener.stop()
                 except Exception:
                     logger.debug("停止热键监听失败", exc_info=True)
 
+    def _collect_shutdown_workers(self):
+        """让登录流程和插件停止接新活，并登记退出前必须排空的线程与线程池。"""
         from ui.thread_utils import _ACTIVE_THREADS
         self._shutdown_qthreads = list(_ACTIVE_THREADS)
         self._shutdown_entitlements = []
@@ -1117,41 +1106,21 @@ class ClipboardApp:
         if manager is not None:
             manager.cancel_action()
             self._shutdown_qthreads.extend(manager.active_workers())
-        self._shutdown_executors = [
+        executors = [
             self.main_window._copy_executor,
             self.main_window._io_executor,
             self.main_window._cloud_executor,
-        ] + list(retiring_executors)
-        self._shutdown_executors = [executor for executor in self._shutdown_executors if executor is not None]
-        for widget in self.main_window.findChildren(QWidget):
-            executor = getattr(widget, "_executor", None)
-            if executor is not None:
-                self._shutdown_executors.append(executor)
-        image_executor = getattr(self.clipboard_monitor, "_image_executor", None)
-        if image_executor is not None:
-            self._shutdown_executors.append(image_executor)
+            *retiring_executors,
+        ]
+        executors.extend(
+            getattr(widget, "_executor", None)
+            for widget in self.main_window.findChildren(QWidget)
+        )
+        executors.append(getattr(self.clipboard_monitor, "_image_executor", None))
         # 仅在已导入时才关闭 cloud_login_widget 的线程池，避免退出阶段反向导入新建线程池
         login_mod = sys.modules.get("ui.cloud_login_widget")
-        login_executor = getattr(login_mod, "_executor", None) if login_mod is not None else None
-        if login_executor is not None:
-            self._shutdown_executors.append(login_executor)
-        self._shutdown_executors = list(dict.fromkeys(self._shutdown_executors))
-        for executor in self._shutdown_executors:
-            executor.shutdown(wait=False, cancel_futures=True)
-        screenshot_service = getattr(self, "screenshot_service", None)
-        if screenshot_service is not None and hasattr(screenshot_service, "cancel"):
-            screenshot_service.cancel()
-        self.clipboard_monitor.stop()
-        self.sync_service.stop()
-        if self.cloud_sync_service:
-            self.cloud_sync_service.stop(timeout_ms=0)
-        if self.file_sync_service:
-            self.file_sync_service.stop(timeout_ms=0)
-        self._quit_drain_timer = QTimer(self.app)
-        self._quit_drain_timer.setInterval(50)
-        self._quit_drain_timer.timeout.connect(self._drain_quit)
-        self._quit_drain_timer.start()
-        self._drain_quit()
+        executors.append(getattr(login_mod, "_executor", None))
+        self._shutdown_executors = list(dict.fromkeys(e for e in executors if e is not None))
 
     def _drain_quit(self):
         from ui.thread_utils import _ACTIVE_THREADS

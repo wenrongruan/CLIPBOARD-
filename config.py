@@ -247,142 +247,84 @@ def _as_str_map(value) -> dict:
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _parse_floating_position(value, default) -> Optional[Tuple[int, int]]:
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        return _as_int(value[0], 0), _as_int(value[1], 0)
+    return None
+
+
+def _parse_bool(value, default: bool) -> bool:
+    return bool(value)
+
+
+def _parse_strict_bool(value, default: bool) -> bool:
+    # Why: 局域网开关涉及远程控制本机，只认真正的 true，"false"/1 之类的脏值一律视为关。
+    return value is True
+
+
+# 按字段默认值的类型选解析器；新增普通字段只需在 AppSettings 里声明一次。
+_PARSER_BY_TYPE = {bool: _parse_bool, int: _as_int, str: _as_str}
+
+# 不能只凭默认值类型解析的字段
+_SPECIAL_PARSERS = {
+    "cloud_api_url": lambda v, d: _normalize_cloud_api_url(_as_str(v, d)),
+    "floating_position": _parse_floating_position,
+    "lan_screen_quality": lambda v, d: v if v in ("smooth", "balanced", "hd") else d,
+    "db_profiles": lambda v, d: _as_str_map(v),
+    "disabled_plugins": lambda v, d: _as_str_tuple(v),
+    "excluded_source_apps": lambda v, d: _as_str_tuple(v),
+}
+
+
+def _build_field_parsers(cls, special: Mapping[str, Any]) -> dict:
+    """返回 {字段名: (解析器, 默认值)}。没有解析器的字段类型在导入时就 KeyError，不会漏读。"""
+    defaults = cls()
+    parsers = {}
+    for f in fields(cls):
+        if f.name == "mysql":
+            continue
+        default = getattr(defaults, f.name)
+        parser = special.get(f.name)
+        if parser is None:
+            parser = _PARSER_BY_TYPE[type(default)]
+            if parser is _parse_bool and f.name.startswith("lan_"):
+                parser = _parse_strict_bool
+        parsers[f.name] = (parser, default)
+    return parsers
+
+
+_APP_PARSERS = _build_field_parsers(AppSettings, _SPECIAL_PARSERS)
+_MYSQL_PARSERS = _build_field_parsers(MysqlConnection, {})
+
+
 def _snapshot_from_dict(data: dict) -> Tuple[AppSettings, dict]:
     """返回 (AppSettings, raw_extras)。extras 包含未被 AppSettings schema 消费的键。
 
     对 JSON 顶层不是 dict 的情况（例如被写成数组/字符串）由调用方兜底。
     """
     extras = {k: v for k, v in data.items() if k not in _APP_FIELD_NAMES}
-
-    floating = data.get("floating_position")
-    if isinstance(floating, (list, tuple)) and len(floating) == 2:
-        floating_pos: Optional[Tuple[int, int]] = (
-            _as_int(floating[0], 0),
-            _as_int(floating[1], 0),
-        )
-    else:
-        floating_pos = None
-
-    snapshot = AppSettings(
-        device_id=_as_str(data.get("device_id"), ""),
-        device_name=_as_str(data.get("device_name"), ""),
-        database_path=_as_str(data.get("database_path"), ""),
-        db_type=_as_str(data.get("db_type"), "sqlite"),
-        mysql=MysqlConnection(
-            host=_as_str(data.get("mysql_host"), "localhost"),
-            port=_as_int(data.get("mysql_port"), 3306),
-            user=_as_str(data.get("mysql_user"), ""),
-            database=_as_str(data.get("mysql_database"), "clipboard"),
-        ),
-        sync_mode=_as_str(data.get("sync_mode"), "local"),
-        last_sync_id=_as_int(data.get("last_sync_id"), 0),
-        cloud_last_sync_id=_as_int(data.get("cloud_last_sync_id"), 0),
-        cloud_api_url=_normalize_cloud_api_url(
-            _as_str(data.get("cloud_api_url"), "https://www.jlike.com")
-        ),
-        cloud_user_email=_as_str(data.get("cloud_user_email"), ""),
-        dock_edge=_as_str(data.get("dock_edge"), "right"),
-        hotkey=_as_str(data.get("hotkey"), ""),
-        is_floating=bool(data.get("is_floating", False)),
-        floating_position=floating_pos,
-        screenshot_hotkey=_as_str(data.get("screenshot_hotkey"), ""),
-        screenshot_copy_to_clipboard=bool(data.get("screenshot_copy_to_clipboard", True)),
-        language=_as_str(data.get("language"), "zh_CN"),
-        lan_enabled=data.get("lan_enabled", False) is True,
-        lan_controller=data.get("lan_controller", True) is True,
-        lan_mouse=data.get("lan_mouse", True) is True,
-        lan_keyboard=data.get("lan_keyboard", True) is True,
-        lan_text=data.get("lan_text", True) is True,
-        lan_images=data.get("lan_images", True) is True,
-        lan_screen=data.get("lan_screen", False) is True,
-        lan_screen_quality=(
-            data.get("lan_screen_quality")
-            if data.get("lan_screen_quality") in ("smooth", "balanced", "hd")
-            else "balanced"
-        ),
-        lan_auto=data.get("lan_auto", True) is True,
-        lan_edge=_as_str(data.get("lan_edge"), 'right'),
-        lan_address=_as_str(data.get("lan_address"), ''),
-        lan_peer_cert=_as_str(data.get("lan_peer_cert"), ''),
-        lan_peer_name=_as_str(data.get("lan_peer_name"), ''),
-        save_text=bool(data.get("save_text", True)),
-        save_images=bool(data.get("save_images", True)),
-        max_text_length=_as_int(data.get("max_text_length"), 0),
-        max_image_size_kb=_as_int(data.get("max_image_size_kb"), 0),
-        max_items=_as_int(data.get("max_items"), 10000),
-        retention_days=_as_int(data.get("retention_days"), 0),
-        poll_interval_ms=_as_int(data.get("poll_interval_ms"), 500),
-        active_profile=_as_str(data.get("active_profile"), "Default"),
-        db_profiles=_as_str_map(data.get("db_profiles")),
-        disabled_plugins=_as_str_tuple(data.get("disabled_plugins")),
-        files_sync_enabled=bool(data.get("files_sync_enabled", False)),
-        files_auto_download=bool(data.get("files_auto_download", False)),
-        files_max_autodownload_mb=_as_int(data.get("files_max_autodownload_mb"), 200),
-        capture_source_title=bool(data.get("capture_source_title", False)),
-        excluded_source_apps=_as_str_tuple(data.get("excluded_source_apps")),
-        onboarding_done=bool(data.get("onboarding_done", False)),
-        cloud_scope_explainer_shown=bool(data.get("cloud_scope_explainer_shown", False)),
-        sidebar_collapsed=bool(data.get("sidebar_collapsed", False)),
-    )
+    mysql = MysqlConnection(**{
+        name: parse(data.get(f"mysql_{name}", default), default)
+        for name, (parse, default) in _MYSQL_PARSERS.items()
+    })
+    snapshot = AppSettings(mysql=mysql, **{
+        name: parse(data.get(name, default), default)
+        for name, (parse, default) in _APP_PARSERS.items()
+    })
     return snapshot, extras
 
 
 def _snapshot_to_dict(s: AppSettings, extras: dict) -> dict:
     """序列化为 JSON 友好字典。mysql 字段扁平化,extras 合并回去。"""
     d: dict = dict(extras)  # 先放 extras,再被已知字段覆盖
-    d.update({
-        "device_id": s.device_id,
-        "device_name": s.device_name,
-        "database_path": s.database_path,
-        "db_type": s.db_type,
-        "mysql_host": s.mysql.host,
-        "mysql_port": s.mysql.port,
-        "mysql_user": s.mysql.user,
-        "mysql_database": s.mysql.database,
-        "sync_mode": s.sync_mode,
-        "last_sync_id": s.last_sync_id,
-        "cloud_last_sync_id": s.cloud_last_sync_id,
-        "cloud_api_url": s.cloud_api_url,
-        "cloud_user_email": s.cloud_user_email,
-        "dock_edge": s.dock_edge,
-        "hotkey": s.hotkey,
-        "is_floating": s.is_floating,
-        "floating_position": list(s.floating_position) if s.floating_position else None,
-        "screenshot_hotkey": s.screenshot_hotkey,
-        "screenshot_copy_to_clipboard": s.screenshot_copy_to_clipboard,
-        "language": s.language,
-        "lan_enabled": s.lan_enabled,
-        "lan_controller": s.lan_controller,
-        "lan_mouse": s.lan_mouse,
-        "lan_keyboard": s.lan_keyboard,
-        "lan_text": s.lan_text,
-        "lan_images": s.lan_images,
-        "lan_screen": s.lan_screen,
-        "lan_screen_quality": s.lan_screen_quality,
-        "lan_auto": s.lan_auto,
-        "lan_edge": s.lan_edge,
-        "lan_address": s.lan_address,
-        "lan_peer_cert": s.lan_peer_cert,
-        "lan_peer_name": s.lan_peer_name,
-        "save_text": s.save_text,
-        "save_images": s.save_images,
-        "max_text_length": s.max_text_length,
-        "max_image_size_kb": s.max_image_size_kb,
-        "max_items": s.max_items,
-        "retention_days": s.retention_days,
-        "poll_interval_ms": s.poll_interval_ms,
-        "active_profile": s.active_profile,
-        "db_profiles": dict(s.db_profiles),
-        "disabled_plugins": list(s.disabled_plugins),
-        "files_sync_enabled": s.files_sync_enabled,
-        "files_auto_download": s.files_auto_download,
-        "files_max_autodownload_mb": s.files_max_autodownload_mb,
-        "capture_source_title": s.capture_source_title,
-        "excluded_source_apps": list(s.excluded_source_apps),
-        "onboarding_done": s.onboarding_done,
-        "cloud_scope_explainer_shown": s.cloud_scope_explainer_shown,
-        "sidebar_collapsed": s.sidebar_collapsed,
-    })
+    for f in fields(AppSettings):
+        value = getattr(s, f.name)
+        if f.name == "mysql":
+            d.update((f"mysql_{m.name}", getattr(value, m.name)) for m in fields(value))
+        elif f.name == "db_profiles":
+            d[f.name] = dict(value)
+        else:
+            d[f.name] = list(value) if isinstance(value, tuple) else value
     return d
 
 
@@ -449,10 +391,13 @@ class SettingsStore:
 
     def snapshot(self) -> AppSettings:
         with self._lock:
-            if self._snapshot is None:
-                self._load_locked()
-                self._ensure_defaults_locked()
+            self._ensure_loaded_locked()
             return self._snapshot
+
+    def _ensure_loaded_locked(self) -> None:
+        if self._snapshot is None:
+            self._load_locked()
+            self._ensure_defaults_locked()
 
     def _load_locked(self) -> None:
         path = self._resolve_path()
@@ -500,9 +445,7 @@ class SettingsStore:
     def update(self, **kwargs) -> AppSettings:
         """原子更新一或多个字段。返回新 snapshot。"""
         with self._lock:
-            if self._snapshot is None:
-                self._load_locked()
-                self._ensure_defaults_locked()
+            self._ensure_loaded_locked()
             new = replace(self._snapshot, **kwargs)
             if new == self._snapshot:
                 return self._snapshot
@@ -514,9 +457,7 @@ class SettingsStore:
     def replace_snapshot(self, new_snapshot: AppSettings) -> AppSettings:
         """整体替换 snapshot。"""
         with self._lock:
-            if self._snapshot is None:
-                self._load_locked()
-                self._ensure_defaults_locked()
+            self._ensure_loaded_locked()
             if new_snapshot == self._snapshot:
                 return self._snapshot
             self._snapshot = new_snapshot
@@ -527,17 +468,17 @@ class SettingsStore:
     def get_raw(self, key: str, default: Any = None) -> Any:
         """读取未被 AppSettings schema 覆盖的字段(供 secure_store fallback 使用)。"""
         with self._lock:
-            if self._snapshot is None:
-                self._load_locked()
-                self._ensure_defaults_locked()
+            self._ensure_loaded_locked()
             return self._extras.get(key, default)
 
     def set_raw(self, key: str, value: Any) -> None:
         """写入未被 schema 覆盖的字段。仅限 secure_store 等基础设施使用。"""
         with self._lock:
-            if self._snapshot is None:
-                self._load_locked()
-                self._ensure_defaults_locked()
+            self._ensure_loaded_locked()
+            # Why: 每次写钥匙串都会顺带把配置里的旧副本清成空串；刷新 token 又总在后台线程，
+            # 那里没有防抖、每次 set_raw 都同步 fsync。值没变且没有待落盘改动时直接返回。
+            if not self._dirty and key in self._extras and self._extras[key] == value:
+                return
             self._extras[key] = value
             self._dirty = True
         self._schedule_save()
@@ -545,9 +486,7 @@ class SettingsStore:
     def export_dict(self) -> dict:
         """导出完整的 settings dict(含 extras)。供 settings_dialog 批量读写。"""
         with self._lock:
-            if self._snapshot is None:
-                self._load_locked()
-                self._ensure_defaults_locked()
+            self._ensure_loaded_locked()
             return _snapshot_to_dict(self._snapshot, self._extras)
 
     def import_dict(self, data: dict) -> AppSettings:
@@ -744,20 +683,26 @@ def _read_auth_json_token(field: str) -> str:
         return ""
 
 
-def get_cloud_access_token() -> str:
-    token = _retrieve_credential_safe("cloud_access_token")
+def _get_cloud_token(field: str) -> str:
+    """读取 access_token / refresh_token，凭据键名为 cloud_<field>。"""
+    key = f"cloud_{field}"
+    token = _retrieve_credential_safe(key)
     if token:
         return token
     # keyring/加密存储没拿到，兜底读 auth.json；命中后顺手补写回 keyring，
     # 让下一次走常规路径即可拿到，不必每次都读文件
-    fallback = _read_auth_json_token("access_token")
+    fallback = _read_auth_json_token(field)
     if fallback:
         try:
             from utils.secure_store import store_credential
-            store_credential("cloud_access_token", fallback)
+            store_credential(key, fallback)
         except Exception:
             logger.debug("auth.json fallback 回写 keyring 失败", exc_info=True)
     return fallback
+
+
+def get_cloud_access_token() -> str:
+    return _get_cloud_token("access_token")
 
 
 def _clear_auth_json_field(field: str) -> None:
@@ -799,17 +744,7 @@ def set_cloud_access_token(token: str) -> None:
 
 
 def get_cloud_refresh_token() -> str:
-    token = _retrieve_credential_safe("cloud_refresh_token")
-    if token:
-        return token
-    fallback = _read_auth_json_token("refresh_token")
-    if fallback:
-        try:
-            from utils.secure_store import store_credential
-            store_credential("cloud_refresh_token", fallback)
-        except Exception:
-            logger.debug("auth.json fallback 回写 keyring 失败", exc_info=True)
-    return fallback
+    return _get_cloud_token("refresh_token")
 
 
 def set_cloud_refresh_token(token: str) -> None:
@@ -971,9 +906,10 @@ def apply_profile(name: str) -> None:
     raw_db = profile.get("mysql_database", s.mysql.database)
     if raw_db:
         validate_mysql_database_name(str(raw_db))
+    port = _as_int(profile.get("mysql_port"), s.mysql.port)
     new_mysql = MysqlConnection(
         host=str(profile.get("mysql_host", s.mysql.host)),
-        port=_as_int(profile.get("mysql_port"), s.mysql.port, 1, 65535),
+        port=port if 1 <= port <= 65535 else s.mysql.port,
         user=str(profile.get("mysql_user", s.mysql.user)),
         database=str(raw_db),
     )

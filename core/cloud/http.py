@@ -171,7 +171,11 @@ class HttpClient:
         self._client = self._new_client()
 
     def _new_client(self):
-        return httpx.Client(base_url=self._base_url, timeout=_DEFAULT_TIMEOUT, verify=True)
+        # verify=True 时 httpx 会为直连和每个系统代理各读一遍 CA 证书；客户端在启动
+        # 主线程上构造，因此共用一份由 httpx 按同样规则创建的上下文。
+        return httpx.Client(
+            base_url=self._base_url, timeout=_DEFAULT_TIMEOUT, verify=httpx.create_ssl_context(),
+        )
 
     @staticmethod
     def _close_client(client):

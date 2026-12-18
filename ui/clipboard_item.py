@@ -65,6 +65,9 @@ class ClipboardItemWidget(QWidget):
         btn_count = 2  # star + delete
         if self.item.is_cloud_synced:
             btn_count += 1
+        if self.item.is_image:
+            # 没有缩略图的图片（如云端图片尚未补拉）也走文本布局，但按钮列仍是图片那一套
+            btn_count += 2 if self.item.is_cloud_synced else 1  # save + 已同步时的 url
         buttons_h = btn_count * 22 + (btn_count - 1) * 2
         return m.top() + m.bottom() + max(content_h, buttons_h)
 

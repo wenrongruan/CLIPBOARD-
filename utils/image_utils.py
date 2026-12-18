@@ -1,5 +1,5 @@
 import io
-from typing import Tuple, Optional
+from typing import Tuple, Union
 from PIL import Image
 
 # 限制最大图片像素数，防止解压炸弹导致内存耗尽（约 50M 像素）
@@ -7,9 +7,15 @@ Image.MAX_IMAGE_PIXELS = 50_000_000
 
 
 def create_thumbnail(
-    image_data: bytes, size: Tuple[int, int] = (100, 100)
+    image_data: Union[bytes, Image.Image], size: Tuple[int, int] = (100, 100)
 ) -> bytes:
-    with Image.open(io.BytesIO(image_data)) as image:
+    """生成 JPEG 缩略图。手上已有解码后的图时直接传 Image，省去一次完整解码。"""
+    # Image.thumbnail 就地缩小，不能改动调用方的图。
+    if isinstance(image_data, Image.Image):
+        opened = image_data.copy()
+    else:
+        opened = Image.open(io.BytesIO(image_data))
+    with opened as image:
         image.thumbnail(size, Image.Resampling.BILINEAR)
         encode_src = _flatten_to_rgb(image)
         output = io.BytesIO()

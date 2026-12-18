@@ -5,11 +5,11 @@ from __future__ import annotations
 from typing import List, Optional
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QModelIndex, QRect, Qt, QSize,
+    QAbstractTableModel, QModelIndex, QRect, Qt,
 )
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QApplication, QStyle, QStyledItemDelegate,
+    QStyle, QStyledItemDelegate,
 )
 
 from core.file_models import CloudFile, FileSyncState
@@ -25,6 +25,23 @@ _STATE_DISPLAY = {
     FileSyncState.ERROR.value: "失败",
     FileSyncState.REMOTE_ONLY.value: "仅云端",
 }
+
+# 只重绘、不触发列宽重算时发出的 role。
+# Why：大小/时间/状态/设备列是 ResizeToContents，dataChanged 只要带上可能影响尺寸的
+# role（含 DisplayRole 和任何自定义 role），QHeaderView 就会把最多 1000 行重新量一遍；
+# 上传进度逐块上报，实测 1000 个文件时每次进度都要占主线程约 200ms。
+_REPAINT_ONLY_ROLES = [Qt.ForegroundRole, Qt.ToolTipRole]
+
+# Qt 以 int 传入 role。预先取整并先判 role：测列宽时每个单元格会查询 8 种 role，
+# 逐次取 Qt.XxxRole 枚举再比较是 data() 的主要开销。
+_DISPLAY_ROLE = int(Qt.DisplayRole)
+_TOOLTIP_ROLE = int(Qt.ToolTipRole)
+_FOREGROUND_ROLE = int(Qt.ForegroundRole)
+_FILE_ROLE = int(Qt.UserRole)
+_PROGRESS_ROLE = _FILE_ROLE + 1
+_HANDLED_ROLES = frozenset(
+    (_DISPLAY_ROLE, _TOOLTIP_ROLE, _FOREGROUND_ROLE, _FILE_ROLE, _PROGRESS_ROLE)
+)
 
 
 def _fmt_size(n: int) -> str:
@@ -74,7 +91,11 @@ class FileListModel(QAbstractTableModel):
                 self._files[i] = f
                 top = self.index(i, 0)
                 bot = self.index(i, self.columnCount() - 1)
-                self.dataChanged.emit(top, bot)
+                # 调用方可能就地修改了模型里的同一个对象，此时无从比较旧文字，按已变化处理。
+                if existing is not f and self._row_texts(existing) == self._row_texts(f):
+                    self.dataChanged.emit(top, bot, _REPAINT_ONLY_ROLES)
+                else:
+                    self.dataChanged.emit(top, bot)
                 return
         self.beginInsertRows(QModelIndex(), 0, 0)
         self._files.insert(0, f)
@@ -102,7 +123,7 @@ class FileListModel(QAbstractTableModel):
         for i, f in enumerate(self._files):
             if f.id == local_id:
                 idx = self.index(i, self.COL_STATE)
-                self.dataChanged.emit(idx, idx, [Qt.DisplayRole, Qt.UserRole + 1])
+                self.dataChanged.emit(idx, idx, _REPAINT_ONLY_ROLES)
                 return
 
     def progress_for(self, local_id: int) -> tuple[int, int]:
@@ -122,38 +143,45 @@ class FileListModel(QAbstractTableModel):
             return _HEADERS[section]
         return None
 
-    def data(self, index: QModelIndex, role=Qt.DisplayRole):
-        if not index.isValid():
+    def _cell_text(self, f: CloudFile, col: int) -> Optional[str]:
+        if col == self.COL_NAME:
+            return f.name or "(未命名)"
+        if col == self.COL_SIZE:
+            return _fmt_size(f.size_bytes)
+        if col == self.COL_MTIME:
+            return _fmt_ts(f.mtime)
+        if col == self.COL_STATE:
+            if f.is_deleted:
+                return "删除失败" if f.sync_state == FileSyncState.ERROR.value else "删除中"
+            return _STATE_DISPLAY.get(f.sync_state, f.sync_state)
+        if col == self.COL_DEVICE:
+            return f.device_name or f.device_id or ""
+        return None
+
+    def _row_texts(self, f: CloudFile) -> list:
+        return [self._cell_text(f, col) for col in range(len(_HEADERS))]
+
+    def data(self, index: QModelIndex, role=_DISPLAY_ROLE):
+        if role not in _HANDLED_ROLES or not index.isValid():
             return None
         f = self._files[index.row()]
         col = index.column()
-        if role == Qt.DisplayRole:
-            if col == self.COL_NAME:
-                return f.name or "(未命名)"
-            if col == self.COL_SIZE:
-                return _fmt_size(f.size_bytes)
-            if col == self.COL_MTIME:
-                return _fmt_ts(f.mtime)
-            if col == self.COL_STATE:
-                if f.is_deleted:
-                    return "删除失败" if f.sync_state == FileSyncState.ERROR.value else "删除中"
-                return _STATE_DISPLAY.get(f.sync_state, f.sync_state)
-            if col == self.COL_DEVICE:
-                return f.device_name or f.device_id or ""
-        elif role == Qt.ToolTipRole:
+        if role == _DISPLAY_ROLE:
+            return self._cell_text(f, col)
+        elif role == _TOOLTIP_ROLE:
             if col == self.COL_NAME:
                 name = f.name or "(未命名)"
                 return f"{name}\n{f.local_path}" if f.local_path else name
             if col == self.COL_STATE and f.last_error:
                 return f.last_error
-        elif role == Qt.ForegroundRole and col == self.COL_STATE:
+        elif role == _FOREGROUND_ROLE and col == self.COL_STATE:
             if f.sync_state == FileSyncState.ERROR.value:
                 return QColor(COLORS["danger"])
             if f.sync_state == FileSyncState.SYNCED.value:
                 return QColor(COLORS["accent"])
-        elif role == Qt.UserRole:
+        elif role == _FILE_ROLE:
             return f
-        elif role == Qt.UserRole + 1 and col == self.COL_STATE:
+        elif role == _PROGRESS_ROLE and col == self.COL_STATE:
             # 返回 (is_syncing, done, total)
             if not f.is_deleted and f.sync_state == FileSyncState.SYNCING.value:
                 done, total = self._progress.get(f.id or 0, (0, f.size_bytes))
@@ -169,7 +197,7 @@ class ProgressDelegate(QStyledItemDelegate):
     # 0% → ~100% 的整个上传过程状态列看起来就是空白。自绘槽 + 填充 + 文字保证可见。
 
     def paint(self, painter, option, index):
-        data = index.data(Qt.UserRole + 1)
+        data = index.data(_PROGRESS_ROLE)
         if data and isinstance(data, tuple) and data[0]:
             done, total = data[1], max(1, data[2])
             pct = int(min(100, max(0, done * 100 / total)))

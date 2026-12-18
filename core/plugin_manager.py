@@ -15,6 +15,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -31,7 +32,7 @@ from config import (
 )
 from i18n import t
 from .models import ClipboardItem
-from .plugin_api import PluginBase, PluginAction, PluginResult
+from .plugin_api import PluginBase, PluginResult
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,24 @@ def _collect_plugin_allowed_methods(real_client) -> dict:
     return per_domain
 
 
+def _resolve_plugin_method(label: str, methods: dict, permissions: frozenset, name: str):
+    """权限代理的统一判定：只放行已登记且权限满足的方法，其余一律 PermissionError。"""
+    entry = methods.get(name)
+    if entry is not None:
+        attr, required = entry
+        if required and required not in permissions:
+            raise PermissionError(
+                f"插件未声明 '{required}' 权限，禁止调用 {label}.{name}"
+            )
+        return attr
+    if name.startswith("_") and name != "__class__":
+        raise PermissionError(f"插件禁止访问 {label} 私有属性: {name}")
+    raise PermissionError(
+        f"{label}.{name} 未登记为插件可用 API（默认拒绝）。"
+        f"如确需开放，请在对应 domain client 方法上标注 @requires_plugin_permission"
+    )
+
+
 def _make_default_deny_proxy(label: str, methods: dict, permissions: frozenset):
     """构造只放行 methods 中已登记方法的代理（默认拒绝）。
 
@@ -94,20 +113,7 @@ def _make_default_deny_proxy(label: str, methods: dict, permissions: frozenset):
         __slots__ = ()
 
         def __getattr__(self, name):
-            entry = methods.get(name)
-            if entry is not None:
-                attr, required = entry
-                if required and required not in permissions:
-                    raise PermissionError(
-                        f"插件未声明 '{required}' 权限，禁止调用 {label}.{name}"
-                    )
-                return attr
-            if name.startswith("_") and name != "__class__":
-                raise PermissionError(f"插件禁止访问 {label} 私有属性: {name}")
-            raise PermissionError(
-                f"{label}.{name} 未登记为插件可用 API（默认拒绝）。"
-                f"如确需开放，请在对应 domain client 方法上标注 @requires_plugin_permission"
-            )
+            return _resolve_plugin_method(label, methods, permissions, name)
 
         def __setattr__(self, name, value):
             # 拒绝写入，防止插件改 token / 覆盖代理状态
@@ -157,20 +163,7 @@ def _make_plugin_cloud_client_proxy(real_client, permissions: list):
                 return getattr(real_client, name)
             if name in domains:
                 return domains[name]
-            entry = flat.get(name)
-            if entry is not None:
-                attr, required = entry
-                if required and required not in perms:
-                    raise PermissionError(
-                        f"插件未声明 '{required}' 权限，禁止调用 CloudAPIClient.{name}"
-                    )
-                return attr
-            if name.startswith("_") and name != "__class__":
-                raise PermissionError(f"插件禁止访问 CloudAPIClient 私有属性: {name}")
-            raise PermissionError(
-                f"CloudAPIClient.{name} 未登记为插件可用 API（默认拒绝）。"
-                f"如确需开放，请在对应 domain client 方法上标注 @requires_plugin_permission"
-            )
+            return _resolve_plugin_method("CloudAPIClient", flat, perms, name)
 
         def __setattr__(self, name, value):
             # 拒绝写入，防止插件改 token / 覆盖代理状态
@@ -300,7 +293,12 @@ class PluginManager(QObject):
                     if not self._is_builtin_plugin_dir(plugin_dir) and self._is_unsafe_plugin_dir(entry):
                         logger.error(f"插件子目录权限或属主不安全，已拒绝加载: {entry}")
                         continue
-                    self._load_single_plugin(entry)
+                    try:
+                        self._load_single_plugin(entry)
+                    except Exception:
+                        # Why: manifest 由插件作者手写，字段类型不可信；
+                        # 一个坏插件抛异常不能让排在它后面的插件全部加载不上。
+                        logger.exception(f"加载插件失败，已跳过: {entry}")
 
         self.plugins_changed.emit()
 
@@ -342,24 +340,15 @@ class PluginManager(QObject):
                 return True
         return False
 
+    def _set_status(self, plugin_id: str, status: str, message: str, **extra):
+        self._plugin_status[plugin_id] = {"status": status, "message": message, **extra}
+
     def _load_single_plugin(self, plugin_path: Path):
         """加载单个插件"""
-        import re
-        manifest_path = plugin_path / "manifest.json"
-        if manifest_path.is_symlink():
-            logger.warning(f"拒绝加载符号链接 manifest: {manifest_path}")
+        manifest = self._read_manifest(plugin_path / "manifest.json")
+        if manifest is None:
             return
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                manifest = json.load(f)
-        except (json.JSONDecodeError, IOError) as e:
-            logger.warning(f"Failed to read manifest: {manifest_path}: {e}")
-            return
-
-        plugin_id = manifest.get("id")
-        if not isinstance(plugin_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', plugin_id):
-            logger.warning(f"不安全或缺失的插件 ID: {plugin_id!r} ({manifest_path})")
-            return
+        plugin_id = manifest["id"]
 
         # 禁用的插件不执行任何代码。旧实现 load_plugins 不看 is_plugin_enabled，
         # "禁用"只过滤了菜单 —— 用户在设置里关掉插件后，重启前其 on_load() 仍会
@@ -368,10 +357,7 @@ class PluginManager(QObject):
             logger.info(f"Plugin {plugin_id} is disabled by user, skipping load")
             self._manifests[plugin_id] = manifest
             self._plugin_paths[plugin_id] = plugin_path
-            self._plugin_status[plugin_id] = {
-                "status": "disabled",
-                "message": "已在设置中禁用",
-            }
+            self._set_status(plugin_id, "disabled", "已在设置中禁用")
             return
 
         # 避免重复加载
@@ -384,33 +370,59 @@ class PluginManager(QObject):
 
         # 版本兼容性检查
         if not self._check_version_compat(manifest):
-            self._plugin_status[plugin_id] = {
-                "status": "incompatible",
-                "message": f"需要 SharedClipboard >= {manifest.get('min_app_version')}",
-            }
-            logger.warning(f"Plugin {plugin_id} incompatible: requires app >= {manifest.get('min_app_version')}")
+            min_version = manifest.get("min_app_version")
+            self._set_status(plugin_id, "incompatible", f"需要 SharedClipboard >= {min_version}")
+            logger.warning(f"Plugin {plugin_id} incompatible: requires app >= {min_version}")
             return
 
         # 依赖检查
         deps_ok, missing = self._check_dependencies(manifest)
         if not deps_ok:
-            self._plugin_status[plugin_id] = {
-                "status": "missing_deps",
-                "message": f"缺少依赖: {', '.join(missing)}",
-                "missing_deps": missing,
-            }
+            self._set_status(
+                plugin_id, "missing_deps", f"缺少依赖: {', '.join(missing)}", missing_deps=missing,
+            )
             logger.warning(f"Plugin {plugin_id} missing deps: {missing}")
             return
 
-        # 动态导入（防止路径遍历攻击）
+        module_path = self._resolve_entry_point(plugin_id, plugin_path, manifest)
+        if module_path is None:
+            return
+        plugin_class = self._import_plugin_class(plugin_id, module_path)
+        if plugin_class is None:
+            return
+        self._activate_plugin(plugin_id, plugin_class, manifest)
+
+    @staticmethod
+    def _read_manifest(manifest_path: Path) -> Optional[dict]:
+        """读取 manifest.json；不可读、不是对象或 ID 不安全时返回 None。"""
+        if manifest_path.is_symlink():
+            logger.warning(f"拒绝加载符号链接 manifest: {manifest_path}")
+            return None
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except (ValueError, OSError) as e:  # ValueError 含 JSON 语法错误与非 UTF-8 内容
+            logger.warning(f"Failed to read manifest: {manifest_path}: {e}")
+            return None
+        if not isinstance(manifest, dict):
+            logger.warning(f"manifest 顶层不是对象: {manifest_path}")
+            return None
+
+        plugin_id = manifest.get("id")
+        if not isinstance(plugin_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', plugin_id):
+            logger.warning(f"不安全或缺失的插件 ID: {plugin_id!r} ({manifest_path})")
+            return None
+        return manifest
+
+    def _resolve_entry_point(
+        self, plugin_id: str, plugin_path: Path, manifest: dict,
+    ) -> Optional[Path]:
+        """校验并返回入口文件路径（防止路径遍历攻击）；不通过时记状态并返回 None。"""
         entry_point = manifest.get("entry_point", "plugin.py")
         if os.path.isabs(entry_point):
             logger.warning(f"Suspicious entry_point in {plugin_id}: {entry_point}")
-            self._plugin_status[plugin_id] = {
-                "status": "error",
-                "message": f"不安全的入口路径: {entry_point}",
-            }
-            return
+            self._set_status(plugin_id, "error", f"不安全的入口路径: {entry_point}")
+            return None
         module_path = plugin_path / entry_point
         # resolve 后校验最终路径仍在插件目录内，防止 .. 或软链逃逸
         try:
@@ -419,26 +431,20 @@ class PluginManager(QObject):
             resolved_module.relative_to(resolved_plugin)
         except (ValueError, OSError) as e:
             logger.warning(f"Entry point escapes plugin dir in {plugin_id}: {entry_point} ({e})")
-            self._plugin_status[plugin_id] = {
-                "status": "error",
-                "message": f"入口路径越界: {entry_point}",
-            }
-            return
+            self._set_status(plugin_id, "error", f"入口路径越界: {entry_point}")
+            return None
         if not module_path.exists():
             logger.warning(f"Entry point not found: {module_path}")
-            self._plugin_status[plugin_id] = {
-                "status": "error",
-                "message": f"入口文件不存在: {entry_point}",
-            }
-            return
+            self._set_status(plugin_id, "error", f"入口文件不存在: {entry_point}")
+            return None
         if not self._is_builtin_plugin_dir(plugin_path) and self._is_unsafe_plugin_dir(resolved_module):
             logger.error(f"插件入口文件权限或属主不安全，已拒绝加载: {resolved_module}")
-            self._plugin_status[plugin_id] = {
-                "status": "error",
-                "message": "入口文件权限不安全",
-            }
-            return
+            self._set_status(plugin_id, "error", "入口文件权限不安全")
+            return None
+        return module_path
 
+    def _import_plugin_class(self, plugin_id: str, module_path: Path) -> Optional[type]:
+        """执行插件模块并返回其中的 PluginBase 子类；失败时记状态并返回 None。"""
         try:
             spec = importlib.util.spec_from_file_location(
                 f"plugins.{plugin_id}", str(module_path)
@@ -451,29 +457,21 @@ class PluginManager(QObject):
                 spec.loader.exec_module(module)
         except Exception as e:
             logger.exception(f"Failed to import plugin {plugin_id}")
-            self._plugin_status[plugin_id] = {
-                "status": "error",
-                "message": f"导入失败: {str(e)}",
-            }
-            return
+            self._set_status(plugin_id, "error", f"导入失败: {str(e)}")
+            return None
 
-        # 查找 PluginBase 子类并实例化
-        plugin_class = None
         for attr_name in dir(module):
             attr = getattr(module, attr_name)
             if (isinstance(attr, type) and issubclass(attr, PluginBase)
                     and attr is not PluginBase):
-                plugin_class = attr
-                break
+                return attr
 
-        if plugin_class is None:
-            logger.warning(f"No PluginBase subclass found in {module_path}")
-            self._plugin_status[plugin_id] = {
-                "status": "error",
-                "message": "未找到 PluginBase 子类",
-            }
-            return
+        logger.warning(f"No PluginBase subclass found in {module_path}")
+        self._set_status(plugin_id, "error", "未找到 PluginBase 子类")
+        return None
 
+    def _activate_plugin(self, plugin_id: str, plugin_class: type, manifest: dict):
+        """实例化插件、注入框架依赖并登记到扩展点。"""
         try:
             plugin = plugin_class()
             if plugin.get_id() != plugin_id:
@@ -484,7 +482,7 @@ class PluginManager(QObject):
             plugin._cloud_client = self._wrap_cloud_client_for(plugin_id)
             plugin.on_load()
             self._plugins[plugin_id] = plugin
-            self._plugin_status[plugin_id] = {"status": "loaded", "message": ""}
+            self._set_status(plugin_id, "loaded", "")
             # Phase 7: 同步到扩展点注册表（如已注入）。
             if self._extension_points is not None:
                 try:
@@ -496,10 +494,7 @@ class PluginManager(QObject):
             logger.info(f"Plugin loaded: {plugin_id} v{manifest.get('version', '?')}")
         except Exception as e:
             logger.exception(f"Failed to instantiate plugin {plugin_id}")
-            self._plugin_status[plugin_id] = {
-                "status": "error",
-                "message": f"实例化失败: {str(e)}",
-            }
+            self._set_status(plugin_id, "error", f"实例化失败: {str(e)}")
 
     def unload_all(self):
         """卸载所有插件（先取消并尽量等待在途 worker 退出）。"""
@@ -510,25 +505,30 @@ class PluginManager(QObject):
             except RuntimeError:
                 pass
         for plugin_id, plugin in self._plugins.items():
-            try:
-                plugin.on_unload()
-            except Exception:
-                logger.exception(f"Error unloading plugin {plugin_id}")
-            # Phase 7: 从扩展点注册表移除。
-            if self._extension_points is not None:
-                try:
-                    self._extension_points.unregister_plugin(plugin_id)
-                except Exception:
-                    logger.exception(f"Failed to unregister extension points for {plugin_id}")
-            # 关闭 logger handler 防止文件句柄泄漏
-            plugin_logger = logging.getLogger(f"plugin.{plugin_id}")
-            for handler in plugin_logger.handlers[:]:
-                handler.close()
-                plugin_logger.removeHandler(handler)
+            self._teardown_plugin(plugin_id, plugin)
         self._plugins.clear()
         self._manifests.clear()
         self._plugin_status.clear()
         self._plugin_paths.clear()
+
+    def _teardown_plugin(self, plugin_id: str, plugin: Optional[PluginBase]):
+        """停掉单个插件实例并释放它占用的扩展点和日志句柄。未加载的插件传 None。"""
+        if plugin is not None:
+            try:
+                plugin.on_unload()
+            except Exception:
+                logger.exception(f"Error unloading plugin {plugin_id}")
+        # Phase 7: 从扩展点注册表移除。
+        if self._extension_points is not None:
+            try:
+                self._extension_points.unregister_plugin(plugin_id)
+            except Exception:
+                logger.exception(f"Failed to unregister extension points for {plugin_id}")
+        # 关闭 logger handler 防止文件句柄泄漏
+        plugin_logger = logging.getLogger(f"plugin.{plugin_id}")
+        for handler in plugin_logger.handlers[:]:
+            handler.close()
+            plugin_logger.removeHandler(handler)
 
     def reload_plugins(self):
         """重新加载所有插件"""
@@ -664,16 +664,19 @@ class PluginManager(QObject):
         worker.start()
         return True
 
+    def _stop_timeout_timer(self):
+        if self._timeout_timer:
+            self._timeout_timer.stop()
+            self._timeout_timer.deleteLater()
+            self._timeout_timer = None
+
     def cancel_action(self):
         """取消当前执行的插件动作"""
         for worker in self.active_workers():
             worker.cancel()
         if self._active_worker:
             # 不立即清理 _active_worker，等线程的 finished/error 信号自然触发 _cleanup_worker
-            if self._timeout_timer:
-                self._timeout_timer.stop()
-                self._timeout_timer.deleteLater()
-                self._timeout_timer = None
+            self._stop_timeout_timer()
 
     def _on_worker_progress(self, percent: int, message: str):
         self.action_progress.emit(percent, message)
@@ -696,10 +699,7 @@ class PluginManager(QObject):
         if worker and not worker.is_cancelled:
             worker.cancel()
             # 移入 retiring 集合并解除当前活跃占用，防止阻塞 I/O 插件永久锁死插件系统
-            if self._timeout_timer:
-                self._timeout_timer.stop()
-                self._timeout_timer.deleteLater()
-                self._timeout_timer = None
+            self._stop_timeout_timer()
             try:
                 worker.progress.disconnect()
                 worker.finished.disconnect()
@@ -722,10 +722,7 @@ class PluginManager(QObject):
         if worker is None:
             return
         if worker is self._active_worker:
-            if self._timeout_timer:
-                self._timeout_timer.stop()
-                self._timeout_timer.deleteLater()
-                self._timeout_timer = None
+            self._stop_timeout_timer()
             self._active_worker = None
             self._retiring_workers.add(worker)
         elif worker not in self._retiring_workers:
@@ -882,21 +879,7 @@ class PluginManager(QObject):
             except ValueError:
                 continue
             # 先卸载内存实例与扩展点，再删除磁盘目录
-            plugin = self._plugins.pop(plugin_id, None)
-            if plugin is not None:
-                try:
-                    plugin.on_unload()
-                except Exception:
-                    logger.exception(f"Error unloading plugin before uninstall: {plugin_id}")
-            if self._extension_points is not None:
-                try:
-                    self._extension_points.unregister_plugin(plugin_id)
-                except Exception:
-                    logger.exception(f"Failed to unregister extension points for {plugin_id}")
-            plugin_logger = logging.getLogger(f"plugin.{plugin_id}")
-            for handler in plugin_logger.handlers[:]:
-                handler.close()
-                plugin_logger.removeHandler(handler)
+            self._teardown_plugin(plugin_id, self._plugins.pop(plugin_id, None))
             self._manifests.pop(plugin_id, None)
             self._plugin_paths.pop(plugin_id, None)
             self._plugin_status.pop(plugin_id, None)

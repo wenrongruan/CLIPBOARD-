@@ -1,53 +1,19 @@
 import logging
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
+from .models import ITEM_INSERT_COLUMNS
 from .repository import ClipboardRepository
 
 logger = logging.getLogger(__name__)
-
-# 与 ClipboardItem.to_db_tuple() 的字段顺序严格一致（v3.4 起为 13 个值）。
-# 早期版本这里只写了 10 列，导致 execute_many 恒定抛错、被 except 吞掉后
-# 迁移实际写入 0 条却向用户报告"迁移完成"。现在列清单与方言冲突策略都在
-# 运行时按目标库真实 schema 生成，并让失败向上抛。
-_INSERT_COLUMNS: Tuple[str, ...] = (
-    "content_type",
-    "text_content",
-    "image_data",
-    "image_thumbnail",
-    "content_hash",
-    "preview",
-    "device_id",
-    "device_name",
-    "created_at",
-    "is_starred",
-    "space_id",
-    "source_app",
-    "source_title",
-)
 
 
 def _row_dict(item) -> Dict[str, object]:
     """把条目摊平成 {列名: 值}，便于按目标库实际列裁剪。
 
-    不能用 item.to_db_tuple()：它返回的是固定顺序元组，一旦目标库缺列
-    （旧 schema 没有 space_id/source_app/source_title）就无法安全裁剪。
+    不能直接写入 item.to_db_tuple()：它是固定顺序元组，目标库缺列
+    （旧 schema 没有 space_id/source_app/source_title）时无法安全裁剪。
     """
-    text_content, image_data, image_thumbnail = item._payload_db_fields()
-    return {
-        "content_type": item.content_type.value,
-        "text_content": text_content,
-        "image_data": image_data,
-        "image_thumbnail": image_thumbnail,
-        "content_hash": item.content_hash,
-        "preview": item.preview,
-        "device_id": item.device_id,
-        "device_name": item.device_name,
-        "created_at": item.created_at,
-        "is_starred": int(item.is_starred),
-        "space_id": item.space_id,
-        "source_app": item.source_app,
-        "source_title": item.source_title,
-    }
+    return dict(zip(ITEM_INSERT_COLUMNS, item.to_db_tuple()))
 
 
 class DatabaseMigrator:
@@ -67,7 +33,7 @@ class DatabaseMigrator:
     # ========== 目标库 schema 探测 ==========
 
     def _target_columns(self) -> Tuple[str, ...]:
-        """返回目标表真实存在的、且我们认识的列（按 _INSERT_COLUMNS 顺序）。
+        """返回目标表真实存在的、且我们认识的列（按 ITEM_INSERT_COLUMNS 顺序）。
 
         探测失败时回退到全部 13 列并让 INSERT 报错上抛——宁可响亮失败，
         也不要像旧实现那样静默写入 0 条。
@@ -98,13 +64,13 @@ class DatabaseMigrator:
                     found.add(str(name))
         except Exception as e:
             logger.warning(f"探测目标库列失败，按完整 13 列写入: {e}")
-            self._columns = _INSERT_COLUMNS
+            self._columns = ITEM_INSERT_COLUMNS
             return self._columns
 
-        cols = tuple(c for c in _INSERT_COLUMNS if c in found)
+        cols = tuple(c for c in ITEM_INSERT_COLUMNS if c in found)
         if not cols:
             logger.warning("目标库列探测结果为空，按完整 13 列写入")
-            cols = _INSERT_COLUMNS
+            cols = ITEM_INSERT_COLUMNS
         self._columns = cols
         return self._columns
 

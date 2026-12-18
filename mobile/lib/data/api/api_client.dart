@@ -215,6 +215,11 @@ class ApiClient {
       request.bodyBytes = bodyBytes;
     }
 
+    return _sendMapped(request);
+  }
+
+  /// 发出请求并读完响应体，把各种网络异常统一映射为 [CloudApiError]（不检查状态码）。
+  Future<http.Response> _sendMapped(http.Request request) async {
     try {
       final streamed = await _http.send(request).timeout(requestTimeout);
       return await http.Response.fromStream(streamed).timeout(requestTimeout);
@@ -304,16 +309,9 @@ class ApiClient {
           'refresh_token': current.refreshToken,
           'device_id': deviceId,
         }));
-      final streamed = await _http.send(request).timeout(requestTimeout);
-      response = await http.Response.fromStream(streamed).timeout(requestTimeout);
-    } on TimeoutException {
-      return const _RefreshOutcome.transient(CloudApiError('请求超时，请检查网络连接'));
-    } on SocketException {
-      return const _RefreshOutcome.transient(CloudApiError('无法连接到云端服务器，请检查网络'));
-    } on http.ClientException catch (e) {
-      return _RefreshOutcome.transient(CloudApiError('网络请求失败: ${e.message}'));
-    } on HandshakeException catch (e) {
-      return _RefreshOutcome.transient(CloudApiError('安全连接失败: ${e.message}'));
+      response = await _sendMapped(request);
+    } on CloudApiError catch (e) {
+      return _RefreshOutcome.transient(e);
     } catch (_) {
       return const _RefreshOutcome.transient(CloudApiError('网络连接异常，请稍后重试'));
     }
@@ -419,11 +417,8 @@ class ApiClient {
       return builder.takeBytes();
     } on TimeoutException {
       return null;
-    } on SocketException {
-      return null;
-    } on HandshakeException {
-      return null;
     } on IOException {
+      // 含 SocketException、HandshakeException
       return null;
     } on http.ClientException {
       return null;

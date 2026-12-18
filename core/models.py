@@ -8,6 +8,24 @@ import time
 
 logger = logging.getLogger(__name__)
 
+# clipboard_items 的写入列，与 ClipboardItem.to_db_tuple() 逐位对应。
+# add_item 和跨库迁移共用这一份：两边各写一份时曾漏改列数，导致迁移静默写入 0 条。
+ITEM_INSERT_COLUMNS: tuple = (
+    "content_type",
+    "text_content",
+    "image_data",
+    "image_thumbnail",
+    "content_hash",
+    "preview",
+    "device_id",
+    "device_name",
+    "created_at",
+    "is_starred",
+    "space_id",
+    "source_app",
+    "source_title",
+)
+
 
 class ContentType(Enum):
     TEXT = "text"
@@ -67,7 +85,7 @@ class ClipboardItem:
         raise NotImplementedError
 
     def to_db_tuple(self) -> tuple:
-        # v3.4: 末尾追加 space_id / source_app / source_title（不含 tag_ids）
+        # 顺序必须与 ITEM_INSERT_COLUMNS 一致（不含 tag_ids）
         return (
             self.content_type.value,
             *self._payload_db_fields(),

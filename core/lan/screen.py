@@ -7,6 +7,8 @@ import logging
 import sys
 from typing import Optional
 
+from .permission import CachedGrant
+
 logger = logging.getLogger(__name__)
 
 
@@ -200,6 +202,9 @@ def _convert_cgimage_to_bgra_mac(cg_image, width: int, height: int) -> tuple[byt
 class MacScreenCapturer:
     """Capture a macOS display via Quartz CGDisplayCreateImage."""
 
+    def __init__(self) -> None:
+        self._screen_granted = CachedGrant(has_screen_permission)
+
     def list_displays(self) -> list[DisplayInfo]:
         return _list_displays_mac()
 
@@ -213,7 +218,7 @@ class MacScreenCapturer:
             or session.get("CGSSessionScreenIsLocked", False)
         ):
             raise ScreenLockedError("macOS session locked")
-        if not q.CGPreflightScreenCaptureAccess():
+        if not self._screen_granted():
             raise ScreenPermissionError("Screen Recording permission required")
 
     def capture(self, display_id: str = "") -> CapturedFrame:

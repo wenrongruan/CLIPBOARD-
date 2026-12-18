@@ -13,6 +13,7 @@ from core.file_repository import CloudFileRepository
 from core.migration import DatabaseMigrator
 from core.models import TextClipboardItem
 from core.repository import ClipboardRepository
+from tests.legacy_schema import LEGACY_FTS_SQL
 
 
 def _item(content_hash, space_id=None):
@@ -104,12 +105,12 @@ def test_team_pull_keeps_first_cloud_id_for_duplicate_author_rows(tmp_path, qapp
         db.close()
 
 
-def test_existing_global_unique_db_upgrades_without_losing_rows_or_fts(tmp_path, monkeypatch):
+def test_existing_global_unique_db_upgrades_without_losing_rows(tmp_path, monkeypatch):
     path = tmp_path / "old.db"
     conn = sqlite3.connect(path)
     try:
         conn.executescript(DatabaseManager.CREATE_TABLE_SQL)
-        conn.executescript(DatabaseManager.CREATE_FTS_SQL)
+        conn.executescript(LEGACY_FTS_SQL)
         for column in ("cloud_id INTEGER", "space_id TEXT", "source_app TEXT", "source_title TEXT"):
             conn.execute(f"ALTER TABLE clipboard_items ADD COLUMN {column}")
         conn.execute(
@@ -157,9 +158,6 @@ def test_existing_global_unique_db_upgrades_without_losing_rows_or_fts(tmp_path,
         assert repo.get_by_hash("old-hash").text_content == "searchable text"
         assert repo.add_item(_item("old-hash", "team-1")) == 101
         with db.get_connection() as conn:
-            rows = conn.execute(
-                "SELECT rowid FROM clipboard_fts WHERE clipboard_fts MATCH 'searchable'"
-            ).fetchall()
             tags = conn.execute("SELECT item_id, tag_id FROM clipboard_tags").fetchall()
             restored_objects = {
                 row[0] for row in conn.execute(
@@ -168,9 +166,9 @@ def test_existing_global_unique_db_upgrades_without_losing_rows_or_fts(tmp_path,
                 )
             }
             foreign_key_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
-        assert len(rows) == 1
         assert [tuple(row) for row in tags] == [(1, "tag-1")]
-        assert restored_objects == {"idx_old_custom", "trg_old_custom", "clipboard_ai"}
+        # 用户自己的索引和触发器要恢复，已移除的全文索引触发器不能跟着回来。
+        assert restored_objects == {"idx_old_custom", "trg_old_custom"}
         assert foreign_key_errors == []
     finally:
         db.close()

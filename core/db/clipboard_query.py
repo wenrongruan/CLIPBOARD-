@@ -1,7 +1,7 @@
 """ClipboardQuery: 列表 / 搜索 / 时间轴 / 标签过滤等只读查询。
 
 持有 ClipboardDAO 引用以复用 _SELECT_FIELDS / _fetchone / _fetchall / _scalar
-以及 _has_fts / _is_mysql 等状态，避免重复实现。
+以及 _is_mysql 等状态，避免重复实现。
 """
 
 import logging
@@ -36,7 +36,6 @@ class ClipboardQuery:
         self.db = db_manager
         self._dao = dao
         self._is_mysql = dao._is_mysql
-        self._has_fts = dao._has_fts
 
     # ------------------------------------------------------------------
     # 分页列表
@@ -59,7 +58,6 @@ class ClipboardQuery:
         def operation(conn) -> Tuple[List[ClipboardItem], int]:
             offset = page * page_size
 
-            # 构造 WHERE 条件
             clauses: List[str] = []
             params_where: List = []
             if starred_only:
@@ -71,21 +69,10 @@ class ClipboardQuery:
                 params_where.append(space_id)
             # space_id == "" → 不追加任何 space 过滤，返回全部空间
 
-            where_clause = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            where_sql = " AND ".join(clauses)
 
-            # 获取总数（条件与分页查询完全一致）
-            count_sql = f"SELECT COUNT(*) FROM clipboard_items {where_clause}"
-            total = self._dao._scalar(conn, count_sql, tuple(params_where))
-
-            # 获取分页数据（不加载完整图片数据以提高性能）
-            sql = f"""
-                SELECT {ClipboardDAO._SELECT_FIELDS_NO_IMAGE}
-                FROM clipboard_items
-                {where_clause}
-                ORDER BY created_at DESC, id DESC
-                LIMIT ? OFFSET ?
-            """
-            rows = self._dao._fetchall(conn, sql, tuple(params_where) + (page_size, offset))
+            total = self._count(conn, where_sql, params_where)
+            rows = self._select_page(conn, where_sql, params_where, page_size, offset)
             items = [ClipboardItem.from_db_row(row) for row in rows]
             # Why 回填 tag_ids：search/get_items_by_tag 都会回填，这里不回填的话
             # 翻页路径拿到的条目标签列为空，UI 表现与搜索路径不一致。
@@ -103,10 +90,12 @@ class ClipboardQuery:
 
             total = self._dao._scalar(conn, "SELECT COUNT(*) FROM clipboard_items")
 
+            # Why 加 id：同一毫秒的条目没有确定顺序时，翻页可能漏掉或重复，迁移
+            # 就会丢数据。取 DESC 是为了能整条反向扫描 idx_created_at，不必排序大字段。
             sql = f"""
                 SELECT {ClipboardDAO._SELECT_FIELDS}
                 FROM clipboard_items
-                ORDER BY created_at ASC
+                ORDER BY created_at ASC, id DESC
                 LIMIT ? OFFSET ?
             """
             rows = self._dao._fetchall(conn, sql, (page_size, offset))
@@ -150,10 +139,11 @@ class ClipboardQuery:
         if starred_only:
             spec.filters.append(Filter(key="is", op=Op.EQ, value="starred"))
         # 旧契约里 page 是 0-based；search() 内部兼容 0/1-based
-        items = self.search(
+        items, total = self._search_page(
             spec, page=max(0, page) + 1, page_size=page_size, space_id=space_id
         )
-        total = self._count_spec(spec, space_id=space_id)
+        if total is None:
+            total = self._count_spec(spec, space_id=space_id)
         return items, total
 
     def search(
@@ -172,9 +162,19 @@ class ClipboardQuery:
           - space_id: 显式 space 过滤；优先级高于 query_spec.filters 中的 space:
                      None 表示个人空间（WHERE space_id IS NULL）；传 "" 表示不过滤
         """
-        if query_spec is None:
-            query_spec = QuerySpec()
+        items, _ = self._search_page(
+            query_spec or QuerySpec(), page, page_size, space_id=space_id
+        )
+        return items
 
+    def _search_page(
+        self,
+        query_spec: QuerySpec,
+        page: int,
+        page_size: int,
+        space_id: Optional[str],
+    ) -> Tuple[List[ClipboardItem], Optional[int]]:
+        """返回 (本页条目, SQL 层命中总数)；仅凭本页无法得知总数时后者为 None。"""
         # page 在新 API 中 1-based，兼容老调用可能传 0
         eff_page = max(page, 1)
         offset = (eff_page - 1) * page_size
@@ -183,9 +183,14 @@ class ClipboardQuery:
         has_regex = bool(query_spec.regex)
         fetch_limit = page_size * 3 if has_regex else page_size
 
-        rows = self._run_query(
-            query_spec, fetch_limit, offset, space_id=space_id, for_count=False
+        where_sql, params = self._build_where(query_spec, space_id)
+        rows = self.db.execute_read(
+            lambda conn: self._select_page(conn, where_sql, params, fetch_limit, offset)
         )
+        # 没取满说明已到结果末尾，总数随之确定，省掉一次同样昂贵的全表 LIKE 计数。
+        # 越过末页的空结果无法反推总数，仍需计数。
+        reached_end = len(rows) < fetch_limit and (rows or offset == 0)
+        total = offset + len(rows) if reached_end else None
         items: List[ClipboardItem] = [ClipboardItem.from_db_row(row) for row in rows]
 
         if has_regex:
@@ -193,7 +198,7 @@ class ClipboardQuery:
             items = items[:page_size]
 
         self._fill_tag_ids(items)
-        return items
+        return items, total
 
     def _count_spec(
         self,
@@ -202,9 +207,8 @@ class ClipboardQuery:
     ) -> int:
         """配合旧 search 返回 total。正则后置过滤会让 total 不精确；
         这里给近似值（SQL 层过滤后的行数），足以驱动旧分页 UI。"""
-        return self._run_query(
-            query_spec, limit=None, offset=0, space_id=space_id, for_count=True
-        )
+        where_sql, params = self._build_where(query_spec, space_id)
+        return self.db.execute_read(lambda conn: self._count(conn, where_sql, params))
 
     # ------------------------------------------------------------------
     # 查询构造
@@ -315,71 +319,53 @@ class ClipboardQuery:
             .replace("_", f"{cls._LIKE_ESC}_")
         )
 
-    def _run_query(
-        self,
-        query_spec: QuerySpec,
-        limit: Optional[int],
-        offset: int,
-        space_id: Optional[str],
-        for_count: bool,
-    ):
-        """根据 has_fts + is_mysql 生成对应 SQL，返回 rows（或 for_count=True 时返回 int）。"""
+    def _keyword_clause(self, text: str) -> Tuple[str, List]:
+        """单个关键词/短语对正文和预览的字面子串匹配。"""
+        pattern = f"%{self._escape_like(text)}%"
+        if self._is_mysql:
+            return (
+                "(text_content LIKE ? ESCAPE '!' OR preview LIKE ? ESCAPE '!')",
+                [pattern, pattern],
+            )
+        # Why 图片单独走子查询：preview 存在 image_data 之后，逐行判断会把每张
+        # 图的 BLOB 页全部读一遍；子查询由 idx_type_created_preview 覆盖，只算一次。
+        return (
+            "(text_content LIKE ? ESCAPE '!'"
+            " OR (content_type = 'text' AND preview LIKE ? ESCAPE '!')"
+            " OR id IN (SELECT id FROM clipboard_items"
+            " WHERE content_type = 'image' AND preview LIKE ? ESCAPE '!'))",
+            [pattern, pattern, pattern],
+        )
+
+    def _build_where(
+        self, query_spec: QuerySpec, space_id: Optional[str]
+    ) -> Tuple[str, List]:
+        """列表与计数共用的过滤条件（不带 WHERE 前缀）及其参数。"""
+        clauses: List[str] = []
+        params: List = []
+        # 列表与计数统一使用字面子串 LIKE。不用全文索引：unicode61 分词只能匹配词首，
+        # 会漏掉中文中部和单字符子串。
+        for text in (*query_spec.keywords, *query_spec.exact_phrases):
+            clause, clause_params = self._keyword_clause(text)
+            clauses.append(clause)
+            params.extend(clause_params)
         filter_clauses, filter_params = self._build_filter_clauses(query_spec, space_id)
+        return " AND ".join(clauses + filter_clauses), params + filter_params
 
-        has_text = bool(query_spec.keywords or query_spec.exact_phrases)
-
-        def op(conn):
-            # unicode61 FTS 仅能匹配词首，遗漏中文中部和单字符子串。
-            # 列表与计数统一使用字面子串 LIKE；不以 FTS 零结果作为回退条件。
-            like_clauses: List[str] = []
-            like_params: List = []
-            if has_text:
-                for kw in query_spec.keywords:
-                    like_clauses.append(
-                        "(text_content LIKE ? ESCAPE '!' OR preview LIKE ? ESCAPE '!')"
-                    )
-                    pattern = f"%{self._escape_like(kw)}%"
-                    like_params.extend([pattern, pattern])
-                for phrase in query_spec.exact_phrases:
-                    like_clauses.append(
-                        "(text_content LIKE ? ESCAPE '!' OR preview LIKE ? ESCAPE '!')"
-                    )
-                    pattern = f"%{self._escape_like(phrase)}%"
-                    like_params.extend([pattern, pattern])
-
-            all_clauses = like_clauses + filter_clauses
-            where_sql = " AND ".join(all_clauses) if all_clauses else ""
-            params = like_params + filter_params
-            return self._do_select(conn, where_sql, params, limit, offset, for_count)
-
-        return self.db.execute_read(op)
-
-    def _do_select(
-        self,
-        conn,
-        where_sql: str,
-        params: List,
-        limit: Optional[int],
-        offset: int,
-        for_count: bool,
-    ):
-        if for_count:
-            count_sql = "SELECT COUNT(*) FROM clipboard_items"
-            if where_sql:
-                count_sql += f" WHERE {where_sql}"
-            return self._dao._scalar(conn, count_sql, tuple(params))
-
-        sql = f"SELECT {ClipboardDAO._SELECT_FIELDS_NO_IMAGE} FROM clipboard_items"
+    def _count(self, conn, where_sql: str, params: List) -> int:
+        sql = "SELECT COUNT(*) FROM clipboard_items"
         if where_sql:
             sql += f" WHERE {where_sql}"
+        return self._dao._scalar(conn, sql, tuple(params))
+
+    def _select_page(
+        self, conn, where_sql: str, params: List, limit: int, offset: int
+    ) -> list:
         # Why 加 id DESC tiebreaker：touch_item 会改写 created_at，同一毫秒内两条
         # 并列时，纯 created_at 排序在翻页之间不稳定 —— 同一行可能出现在两页，
         # 另一行被挤掉，用户表现为"复制了却找不到"。
-        sql += " ORDER BY created_at DESC, id DESC"
-        if limit is not None:
-            sql += " LIMIT ? OFFSET ?"
-            params = params + [limit, offset]
-        return self._dao._fetchall(conn, sql, tuple(params))
+        sql = self._dao._page_sql(where_sql, "created_at DESC, id DESC")
+        return self._dao._fetchall(conn, sql, (*params, limit, offset))
 
     # ReDoS 防护：限制正则长度、扫描单条文本长度并拒绝常见嵌套量词模式
     _MAX_REGEX_LEN = 200
@@ -536,16 +522,10 @@ class ClipboardQuery:
         """按 tag_id 查询条目。"""
         eff_page = max(page, 1)
         offset = (eff_page - 1) * page_size
-        sql = (
-            f"SELECT {ClipboardDAO._SELECT_FIELDS_NO_IMAGE} FROM clipboard_items "
-            f"WHERE id IN (SELECT item_id FROM clipboard_tags WHERE tag_id = ?) "
-            f"ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+        where_sql = "id IN (SELECT item_id FROM clipboard_tags WHERE tag_id = ?)"
+        rows = self.db.execute_read(
+            lambda conn: self._select_page(conn, where_sql, [tag_id], page_size, offset)
         )
-
-        def op(conn):
-            return self._dao._fetchall(conn, sql, (tag_id, page_size, offset))
-
-        rows = self.db.execute_read(op)
         items = [ClipboardItem.from_db_row(row) for row in rows]
         self._fill_tag_ids(items)
         return items

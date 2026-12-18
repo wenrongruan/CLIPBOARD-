@@ -347,15 +347,8 @@ class SubscriptionWidget(QWidget):
                 except Exception:
                     pass
 
-            def _fmt(n):
-                if n <= 0:
-                    return "0"
-                if n >= (1 << 30):
-                    return f"{n / (1 << 30):.2f} GB"
-                return f"{n / (1 << 20):.1f} MB"
-
             if files_quota > 0:
-                self.files_count_label.setText(f"已用 {_fmt(files_used)} / {_fmt(files_quota)}")
+                self.files_count_label.setText(f"已用 {self._fmt_bytes(files_used)} / {self._fmt_bytes(files_quota)}")
                 pct = min(100, int(files_used * 100 / max(1, files_quota)))
                 self.files_usage_progress.setValue(pct)
                 color = "accent" if pct < 80 else ("warning" if pct < 95 else "danger")

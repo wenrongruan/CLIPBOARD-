@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -39,6 +40,31 @@ def _pick_upload_headers(obj: dict) -> Optional[dict]:
     """
     h = obj.get("upload_headers")
     return h if isinstance(h, dict) else None
+
+
+def _remote_identity(srv: dict) -> tuple:
+    """取云端记录的 (cloud_id, sha)。
+
+    后端 /files/sync 的 serializeFileRow() 返回的是 sha256，历史上这里读
+    content_sha256 导致恒为空。两个键都接受，避免再次被契约变更打穿。
+    """
+    cid = int(srv.get("id") or srv.get("cloud_id") or 0)
+    return cid, srv.get("content_sha256") or srv.get("sha256") or ""
+
+
+def _accepts(func, *names) -> bool:
+    """func 是否接受这些具名参数；取不到签名时按旧签名处理。
+
+    CloudAPIClient 是 *args/**kwargs 转发的 facade，签名里没有具名参数，
+    只查参数名会误判为不支持，取消与流式校验就永远不会生效。
+    """
+    try:
+        params = inspect.signature(func).parameters
+    except Exception:
+        return False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(name in params for name in names)
 
 
 class _FileSyncWorker(QObject):
@@ -102,8 +128,7 @@ class _FileSyncWorker(QObject):
                     if int(srv.get("upload_status", 2)) != 2:
                         skipped += 1
                         continue
-                    cid = int(srv.get("id") or srv.get("cloud_id") or 0)
-                    sha = srv.get("content_sha256") or srv.get("sha256") or ""
+                    cid, sha = _remote_identity(srv)
                     if cid <= 0 or not self._apply_remote_file(srv, cid, sha, False, parsed):
                         skipped += 1
                 total = int(data.get("total", 0) or 0)
@@ -163,38 +188,9 @@ class _FileSyncWorker(QObject):
                     if not self._legacy_sync:
                         logger.info("文件同步服务端使用旧版 since_id 协议，已自动兼容")
                     self._legacy_sync = True
-                    legacy_start = self._legacy_since_id
-                    for srv in items:
-                        if not isinstance(srv, dict):
-                            continue
-                        cid = int(srv.get("id") or srv.get("cloud_id") or 0)
-                        sha = srv.get("content_sha256") or srv.get("sha256") or ""
-                        if cid > 0:
-                            self._apply_remote_file(
-                                srv,
-                                cid,
-                                sha,
-                                bool(srv.get("is_deleted", False)),
-                                parsed,
-                            )
-                    self._legacy_since_id = int(
-                        data.get("next_since_id")
-                        or max(
-                            [legacy_start]
-                            + [
-                                int(item.get("id") or item.get("cloud_id") or 0)
-                                for item in items
-                                if isinstance(item, dict)
-                            ]
-                        )
-                    )
-                    if (
-                        not items
-                        or not data.get("has_more")
-                        or self._legacy_since_id <= legacy_start
-                    ):
-                        break
-                    continue
+                    if self._process_legacy_page(data, items, parsed):
+                        continue
+                    break
 
                 page_parsed, cursor = self._process_page(items, cursor)
                 parsed.extend(page_parsed)
@@ -218,6 +214,28 @@ class _FileSyncWorker(QObject):
 
         self.pull_done.emit(parsed, cursor)
 
+    def _process_legacy_page(self, data: dict, items: list, parsed: list) -> bool:
+        """处理一页旧协议记录并推进内存游标，返回是否还应继续翻页。"""
+        legacy_start = self._legacy_since_id
+        for srv in items:
+            if not isinstance(srv, dict):
+                continue
+            cid, sha = _remote_identity(srv)
+            if cid > 0:
+                self._apply_remote_file(
+                    srv, cid, sha, bool(srv.get("is_deleted", False)), parsed,
+                )
+        self._legacy_since_id = int(
+            data.get("next_since_id")
+            or max(
+                [legacy_start]
+                + [_remote_identity(item)[0] for item in items if isinstance(item, dict)]
+            )
+        )
+        return bool(
+            items and data.get("has_more") and self._legacy_since_id > legacy_start
+        )
+
     def _process_page(self, items: list, last_sync_id: int):
         """处理一页云端记录，返回 (parsed, new_cursor)。
 
@@ -233,13 +251,10 @@ class _FileSyncWorker(QObject):
 
         for srv in items:
             change_id = int(srv.get("change_id") or srv.get("id") or 0)
-            cid = int(srv.get("id") or srv.get("cloud_id") or 0)
+            cid, sha = _remote_identity(srv)
             if change_id <= 0:
                 raise ValueError("云端文件事件缺少有效 change_id")
 
-            # 后端 /files/sync 的 serializeFileRow() 返回的是 sha256，历史上这里读
-            # content_sha256 导致恒为空。两个键都接受，避免再次被契约变更打穿。
-            sha = srv.get("content_sha256") or srv.get("sha256") or ""
             is_deleted = bool(srv.get("is_deleted", False))
 
             ok = False
@@ -332,9 +347,20 @@ class _FileSyncWorker(QObject):
                 "mime_type": srv.get("mime_type", existing.mime_type),
                 "mtime": int(srv.get("mtime", existing.mtime)),
             }
-            self.repo.update_meta(existing.id, **changes)
-            parsed.append(self.repo.get_by_id(existing.id) or existing)
+            # 刷新目录会重读账号全部文件，绝大多数没有变化；跳过无效写入，
+            # 避免几千次提交与剪贴板写入争抢数据库写锁。
+            if any(getattr(existing, key) != value for key, value in changes.items()):
+                self.repo.update_meta(existing.id, **changes)
+                existing = self.repo.get_by_id(existing.id) or existing
+            parsed.append(existing)
         return True
+
+    def _mark_error(self, local_id: int, message: str) -> None:
+        """失败收尾时落 ERROR 状态；数据库也不可用时不能掩盖原始错误。"""
+        try:
+            self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, message)
+        except Exception:
+            pass
 
     # ---------- delete ----------
     def _remove_deleted_copy(self, f: CloudFile) -> None:
@@ -384,10 +410,7 @@ class _FileSyncWorker(QObject):
                 local_id,
                 e,
             )
-            try:
-                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
-            except Exception:
-                pass
+            self._mark_error(local_id, str(e))
             self.delete_finished.emit(local_id, False, str(e))
 
     # ---------- upload ----------
@@ -415,16 +438,7 @@ class _FileSyncWorker(QObject):
                 return
 
             try:
-                meta = {
-                    "name": f.name,
-                    "size": f.size_bytes,
-                    "sha256": f.content_sha256,
-                    "mime_type": f.mime_type or "application/octet-stream",
-                    "mtime": f.mtime,
-                    "device_id": self._device_id,
-                    "device_name": self._device_name,
-                }
-                plan = self.cloud_api.files_request_upload(meta)
+                plan = self._request_upload_plan(f)
             except CloudAPIError as e:
                 detail = str(e)
                 debug = (e.payload or {}).get("debug")
@@ -454,7 +468,6 @@ class _FileSyncWorker(QObject):
             self.upload_started.emit(local_id)
 
             mode = plan.get("upload_mode", "single")
-            upload_headers = _pick_upload_headers(plan)
             if mode == "exists":
                 self.repo.update_meta(
                     local_id, sync_state=FileSyncState.SYNCED.value, last_error=None,
@@ -465,45 +478,61 @@ class _FileSyncWorker(QObject):
             if mode == "multipart":
                 self._do_multipart(local_id, f, plan, cloud_id)
             else:
-                url = plan.get("upload_url", "")
-                if upload_headers is None:
-                    upload_headers = {"x-oss-object-acl": "private"}
-                upload_kwargs = dict(
-                    progress_cb=lambda done, total: self.upload_progress.emit(local_id, done, total),
-                    extra_headers=upload_headers,
-                )
-                try:
-                    import inspect
-                    if "cancel_check" in inspect.signature(self.cloud_api.upload_file_to_url).parameters:
-                        upload_kwargs["cancel_check"] = self._is_interrupted
-                except Exception:
-                    pass
-                etag = self.cloud_api.upload_file_to_url(url, f.local_path, **upload_kwargs)
-                # 单段不需 complete，但服务端若返回有效 cloud_id 我们发一次
-                if cloud_id > 0:
-                    self.cloud_api.files_complete_upload(
-                        cloud_id, [{"part_number": 1, "etag": etag}] if etag else [],
-                    )
+                self._do_single(local_id, f, plan, cloud_id)
             self.repo.update_meta(
                 local_id, sync_state=FileSyncState.SYNCED.value, last_error=None,
             )
             self.repo.clear_parts(local_id)
             self.upload_finished.emit(local_id, True, "")
-            if mode != "exists":
-                self.entitlement.record_local_upload(f.size_bytes)
+            self.entitlement.record_local_upload(f.size_bytes)
         except CloudAPIError as e:
-            try:
-                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
-            except Exception:
-                pass
+            self._mark_upload_failed(local_id, str(e))
             self.upload_finished.emit(local_id, False, str(e))
         except Exception as e:
             logger.error(f"上传异常 local_id={local_id}: {e}", exc_info=True)
-            try:
-                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
-            except Exception:
-                pass
+            self._mark_upload_failed(local_id, str(e))
             self.upload_finished.emit(local_id, False, str(e))
+
+    def _request_upload_plan(self, f: CloudFile) -> dict:
+        return self.cloud_api.files_request_upload({
+            "name": f.name,
+            "size": f.size_bytes,
+            "sha256": f.content_sha256,
+            "mime_type": f.mime_type or "application/octet-stream",
+            "mtime": f.mtime,
+            "device_id": self._device_id,
+            "device_name": self._device_name,
+        })
+
+    def _mark_upload_failed(self, local_id: int, message: str) -> None:
+        if not self._is_interrupted():
+            self._mark_error(local_id, message)
+            return
+        # 退出或停止服务打断的上传不是失败：start() 只重新入队 PENDING / SYNCING，
+        # 记成 ERROR 会让用户下次启动后必须手动重传。
+        try:
+            self.repo.set_sync_state(local_id, FileSyncState.PENDING.value)
+        except Exception:
+            pass
+
+    def _do_single(self, local_id: int, f: CloudFile, plan: dict, cloud_id: int):
+        upload_headers = _pick_upload_headers(plan)
+        if upload_headers is None:
+            upload_headers = {"x-oss-object-acl": "private"}
+        upload_kwargs = dict(
+            progress_cb=lambda done, total: self.upload_progress.emit(local_id, done, total),
+            extra_headers=upload_headers,
+        )
+        if _accepts(self.cloud_api.upload_file_to_url, "cancel_check"):
+            upload_kwargs["cancel_check"] = self._is_interrupted
+        etag = self.cloud_api.upload_file_to_url(
+            plan.get("upload_url", ""), f.local_path, **upload_kwargs,
+        )
+        # 单段不需 complete，但服务端若返回有效 cloud_id 我们发一次
+        if cloud_id > 0:
+            self.cloud_api.files_complete_upload(
+                cloud_id, [{"part_number": 1, "etag": etag}] if etag else [],
+            )
 
     def _do_multipart(self, local_id: int, f: CloudFile, plan: dict, cloud_id: int):
         parts_plan = plan.get("parts") or []
@@ -516,14 +545,7 @@ class _FileSyncWorker(QObject):
         # 签名头可能在 plan 顶层（各 part 共用）或每个 part 里，per-part 优先
         plan_headers = _pick_upload_headers(plan)
         done_before_current = 0
-        import inspect
-        supports_cancel = False
-        try:
-            supports_cancel = "cancel_check" in inspect.signature(
-                self.cloud_api.upload_file_to_url
-            ).parameters
-        except Exception:
-            pass
+        supports_cancel = _accepts(self.cloud_api.upload_file_to_url, "cancel_check")
         for p in parts_plan:
             if self._is_interrupted():
                 raise CloudAPIError("文件上传已取消", 0)
@@ -580,18 +602,12 @@ class _FileSyncWorker(QObject):
                 return
             from core.file_storage import sandbox_path_for
             dest = str(sandbox_path_for(f.content_sha256))
-            import inspect
-            dl_params = set()
-            try:
-                dl_params = set(inspect.signature(self.cloud_api.download_file_to).parameters.keys())
-            except Exception:
-                pass
             dl_kwargs = dict(
                 progress_cb=lambda done, total: self.download_progress.emit(local_id, done, total),
             )
-            if "cancel_check" in dl_params:
+            if _accepts(self.cloud_api.download_file_to, "cancel_check"):
                 dl_kwargs["cancel_check"] = self._is_interrupted
-            if "expected_size" in dl_params and "expected_sha256" in dl_params:
+            if _accepts(self.cloud_api.download_file_to, "expected_size", "expected_sha256"):
                 dl_kwargs["expected_size"] = f.size_bytes
                 dl_kwargs["expected_sha256"] = f.content_sha256
                 self.cloud_api.download_file_to(url, dest, **dl_kwargs)
@@ -626,17 +642,14 @@ class _FileSyncWorker(QObject):
             )
             self.download_finished.emit(local_id, True, "")
         except CloudAPIError as e:
-            try:
-                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
-            except Exception:
-                pass
+            # 因停止服务而中断的下载保持原状态，用户下次仍可直接下载。
+            if not self._is_interrupted():
+                self._mark_error(local_id, str(e))
             self.download_finished.emit(local_id, False, str(e))
         except Exception as e:
             logger.error(f"下载异常 local_id={local_id}: {e}", exc_info=True)
-            try:
-                self.repo.set_sync_state(local_id, FileSyncState.ERROR.value, str(e))
-            except Exception:
-                pass
+            if not self._is_interrupted():
+                self._mark_error(local_id, str(e))
             self.download_finished.emit(local_id, False, str(e))
 
 

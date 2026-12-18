@@ -117,8 +117,7 @@ class ClipboardListController(QObject):
                     f"加载剪贴板条目失败：{e}\n\n请查看日志，必要时重启应用。",
                 )
 
-    def make_list_item(self, item: ClipboardItem):
-        """创建 ClipboardItemWidget 和对应的 QListWidgetItem，连接信号。"""
+    def _make_row_widget(self, item: ClipboardItem) -> ClipboardItemWidget:
         widget = ClipboardItemWidget(item)
         widget.clicked.connect(self.item_clicked)
         widget.delete_clicked.connect(self.item_delete_requested)
@@ -126,21 +125,30 @@ class ClipboardListController(QObject):
         widget.save_clicked.connect(self.item_save_requested)
         widget.cloud_delete_clicked.connect(self.cloud_delete_requested)
         widget.image_url_clicked.connect(self.image_url_copy_requested)
+        return widget
 
+    @staticmethod
+    def _row_height(widget: ClipboardItemWidget, target_w: int) -> int:
+        """按行宽算行高。构造、云端标记刷新、宽度变化三处必须共用，否则按钮会被裁掉。"""
+        if widget.hasHeightForWidth():
+            # +8: QListWidget::item 的 margin(3+3) + border(1+1) 占据的纵向空间
+            height = widget.heightForWidth(target_w) + ClipboardItemWidget.ROW_EXTRA
+        else:
+            height = widget.sizeHint().height()
+        min_h = ClipboardItemWidget.MIN_H_IMAGE if widget.item.is_image else ClipboardItemWidget.MIN_H_TEXT
+        return max(height, min_h)
+
+    def make_list_item(self, item: ClipboardItem):
+        """创建 ClipboardItemWidget 和对应的 QListWidgetItem，连接信号。"""
+        widget = self._make_row_widget(item)
         list_item = QListWidgetItem()
         list_item.setData(Qt.UserRole, item.id)
         hint = widget.sizeHint()
-        if widget.hasHeightForWidth():
-            target_w = self._target_row_width(hint.width())
-            # +8: QListWidget::item 的 margin(3+3) + border(1+1) 占据的纵向空间
-            hint_h = widget.heightForWidth(target_w) + ClipboardItemWidget.ROW_EXTRA
-        else:
-            hint_h = hint.height()
-        min_h = ClipboardItemWidget.MIN_H_IMAGE if item.is_image else ClipboardItemWidget.MIN_H_TEXT
         # 宽度仍用 widget 的 sizeHint().width(),让 QListView 自行扩展到 viewport;
         # 若强行写 viewport 宽,纵向滚动条出现后 viewport 变窄,行会比 viewport 宽,
         # 导致右侧按钮被滚动条遮挡。
-        list_item.setSizeHint(QSize(hint.width(), max(hint_h, min_h)))
+        row_h = self._row_height(widget, self._target_row_width(hint.width()))
+        list_item.setSizeHint(QSize(hint.width(), row_h))
         return list_item, widget
 
     def _target_row_width(self, fallback: int) -> int:
@@ -198,10 +206,7 @@ class ClipboardListController(QObject):
                 continue
             w = lw.itemWidget(li)
             if isinstance(w, ClipboardItemWidget) and w.hasHeightForWidth():
-                h = w.heightForWidth(target_w) + ClipboardItemWidget.ROW_EXTRA
-                min_h = ClipboardItemWidget.MIN_H_IMAGE if w.item.is_image else ClipboardItemWidget.MIN_H_TEXT
-                cur_w = li.sizeHint().width()
-                li.setSizeHint(QSize(cur_w, max(h, min_h)))
+                li.setSizeHint(QSize(li.sizeHint().width(), self._row_height(w, target_w)))
         self._restore_scroll(position)
 
     def _install_resize_filter(self):
@@ -238,8 +243,14 @@ class ClipboardListController(QObject):
             list_widget.setItemWidget(list_item, widget)
         self._restore_scroll(position)
         self._update_empty_state()
-        if getattr(self._parent, "timeline_view", None) is not None:
-            self._parent.timeline_view.set_items(self._items)
+        self._refresh_visible_timeline()
+
+    def _refresh_visible_timeline(self):
+        # 列表模式下时间线不可见，on_view_changed 切过去时会用当前条目重建；
+        # 提前同步等于每次刷新都把所有行控件多建一遍。
+        timeline = getattr(self._parent, "timeline_view", None)
+        if self._view_mode == "timeline" and timeline is not None:
+            timeline.set_items(self._items)
 
     def prepend_item(self, item: ClipboardItem):
         """在列表顶部插入单个新条目，避免全量重建。"""
@@ -300,9 +311,7 @@ class ClipboardListController(QObject):
                 and not self._starred_only and not self._current_tag_id
                 and self._current_space_id is None and self._content_type is None):
             self.prepend_item(item)
-            timeline = getattr(self._parent, "timeline_view", None)
-            if self._view_mode == "timeline" and timeline is not None:
-                timeline.set_items(self._items)
+            self._refresh_visible_timeline()
         elif self._current_page == 0 and not self._search_query:
             self.load_items()
         try:
@@ -352,19 +361,15 @@ class ClipboardListController(QObject):
             li = list_widget.item(idx)
             if li is None:
                 continue
-            new_widget = ClipboardItemWidget(self._items[idx])
-            new_widget.clicked.connect(self.item_clicked)
-            new_widget.delete_clicked.connect(self.item_delete_requested)
-            new_widget.star_clicked.connect(self.item_star_requested)
-            new_widget.save_clicked.connect(self.item_save_requested)
-            new_widget.cloud_delete_clicked.connect(self.cloud_delete_requested)
-            new_widget.image_url_clicked.connect(self.image_url_copy_requested)
+            new_widget = self._make_row_widget(self._items[idx])
+            hint_w = li.sizeHint().width()
+            target_w = self._target_row_width(hint_w)
+            # 挂进列表后样式生效：文字按真实字体会变高，图片行的按钮却会被量矮，
+            # 取较大值才能两种都不裁切（图片行也与整页重载的高度一致）。
+            row_h = self._row_height(new_widget, target_w)
             list_widget.setItemWidget(li, new_widget)
-            if new_widget.hasHeightForWidth():
-                target_w = self._target_row_width(li.sizeHint().width())
-                h = new_widget.heightForWidth(target_w) + ClipboardItemWidget.ROW_EXTRA
-                min_h = ClipboardItemWidget.MIN_H_IMAGE if self._items[idx].is_image else ClipboardItemWidget.MIN_H_TEXT
-                li.setSizeHint(QSize(li.sizeHint().width(), max(h, min_h)))
+            row_h = max(row_h, self._row_height(new_widget, target_w))
+            li.setSizeHint(QSize(hint_w, row_h))
         self._restore_scroll(position)
 
     def on_new_items(self, items: List[ClipboardItem]):

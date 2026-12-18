@@ -15,8 +15,17 @@ class ThemeManager(QObject):
         self._updating = False
         self._style_hints = app.styleHints()
         self._style_hints.colorSchemeChanged.connect(self._on_color_scheme_changed)
-        app.installEventFilter(self)
+        self._sync_palette_filter(self._style_hints.colorScheme())
         self._apply_theme(self._system_theme_name(), force=True)
+
+    def _sync_palette_filter(self, scheme):
+        # 装在 QApplication 上的 Python 过滤器会经手全应用每一个事件（列表刷新一次约
+        # 3700 个，占刷新耗时三成），而它只在系统不报告深浅色时才起作用。
+        # 重复安装不会叠加，Qt 会先移除旧的。
+        if scheme == Qt.ColorScheme.Unknown:
+            self._app.installEventFilter(self)
+        else:
+            self._app.removeEventFilter(self)
 
     def _system_theme_name(self) -> str:
         scheme = self._style_hints.colorScheme()
@@ -29,6 +38,7 @@ class ThemeManager(QObject):
         return "dark" if self._app.palette().color(QPalette.Window).lightness() < 128 else "light"
 
     def _on_color_scheme_changed(self, scheme):
+        self._sync_palette_filter(scheme)
         if scheme == Qt.ColorScheme.Dark:
             self._apply_theme("dark")
         elif scheme == Qt.ColorScheme.Light:

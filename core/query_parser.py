@@ -48,32 +48,6 @@ class QuerySpec:
     def is_empty(self) -> bool:
         return not (self.keywords or self.exact_phrases or self.regex or self.filters)
 
-    def fts_match_expression(self) -> str:
-        """把 keywords 和 exact_phrases 拼成 FTS5 MATCH 表达式。
-
-        - exact_phrases 用双引号包裹（内部 ``"`` 转义为 ``""``）。
-        - keywords 做 FTS5 特殊字符转义（``"`` → ``""``；保留 ``*`` 作为前缀通配符）。
-        - 多段之间用空格连接（FTS5 默认 AND）。
-        - 若都为空返回 ``""``。
-        """
-        parts: List[str] = []
-        for phrase in self.exact_phrases:
-            parts.append('"' + phrase.replace('"', '""') + '"')
-        for kw in self.keywords:
-            escaped = kw.replace('"', '""')
-            # 若包含非字母数字字符（除 * 外），用引号包裹以避免 FTS5 语法错误。
-            if _needs_quoting(kw):
-                parts.append('"' + escaped + '"')
-            else:
-                # 自动追加 * 启用 FTS5 前缀匹配，让 "cl" 能命中 "claude"。
-                # 用户若自带 *，避免重复；纯非 ASCII（CJK）token 也加 * 无妨，
-                # FTS5 会按 tokenizer 行为处理。
-                if escaped and not escaped.endswith("*"):
-                    parts.append(escaped + "*")
-                else:
-                    parts.append(escaped)
-        return " ".join(parts)
-
 
 # ---------------------------------------------------------------------------
 # Tokenize
@@ -91,19 +65,6 @@ _SIZE_UNITS = {
     "MB": 1024 ** 2,
     "GB": 1024 ** 3,
 }
-
-
-def _needs_quoting(token: str) -> bool:
-    """检查关键字是否含需要 FTS5 引号保护的特殊字符。"""
-    # 字母、数字、下划线、以及作为前缀通配符的 * 放行。
-    for ch in token:
-        if ch.isalnum() or ch == "_" or ch == "*":
-            continue
-        # 中日韩文字直接交给 FTS5（通常 tokenizer 会处理）。
-        if ord(ch) > 127:
-            continue
-        return True
-    return False
 
 
 def _tokenize(query: str) -> List[Tuple[str, Any]]:

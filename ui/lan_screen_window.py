@@ -637,33 +637,33 @@ class LanScreenWindow(QMainWindow):
             t("lan_exit_fullscreen" if self.isFullScreen() else "lan_fullscreen")
         )
 
-        # Overlay message
+        self.canvas.set_overlay_text(self._overlay_text())
+        self._refresh_stats()
+
+    def _overlay_text(self) -> str:
         state = self.service.screen_stream_state
         reason = self.service.screen_stream_reason
         if not self.service.online:
-            overlay = t("lan_screen_offline")
-        elif state == "starting":
-            overlay = t("lan_screen_waiting")
-        elif state == "idle" and self.service.video_decoder is None:
-            overlay = t(
+            return t("lan_screen_offline")
+        if state == "starting":
+            return t("lan_screen_waiting")
+        if state == "idle" and self.service.video_decoder is None:
+            return t(
                 "lan_screen_waiting" if self.service.peer_screen_enabled else "lan_screen_disabled"
             )
-        elif state == "paused" and reason == "locked":
-            overlay = t("lan_screen_locked")
-        elif state == "error":
-            overlay = t({
+        if state == "paused" and reason == "locked":
+            return t("lan_screen_locked")
+        if state == "error":
+            return t({
                 "permission": "lan_screen_permissions",
                 "codec": "lan_screen_dependency",
                 "disabled": "lan_screen_disabled",
             }.get(reason, "lan_failed"))
-        elif state == "stopped":
-            overlay = t(
+        if state == "stopped":
+            return t(
                 "lan_screen_stopped_by_peer" if reason == "receiver_stopped" else "lan_screen_disabled"
             )
-        else:
-            overlay = ""
-        self.canvas.set_overlay_text(overlay)
-        self._refresh_stats()
+        return ""
 
     def changeEvent(self, ev) -> None:
         if ev.type() == QEvent.ActivationChange and not self.isActiveWindow():

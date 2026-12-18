@@ -13,7 +13,7 @@ import logging
 from typing import List, Optional, Tuple
 
 from .base_database import AbstractDatabaseManager
-from .db.clipboard_dao import ClipboardDAO, _INTEGRITY_ERRORS  # noqa: F401 — _INTEGRITY_ERRORS 保留以兼容历史外部 import
+from .db.clipboard_dao import ClipboardDAO
 from .db.clipboard_query import ClipboardQuery
 from .db.sync_state_dao import SyncStateDAO
 from .models import ClipboardItem, ContentType
@@ -34,9 +34,8 @@ class ClipboardRepository:
         self._dao = ClipboardDAO(db_manager)
         self._query = ClipboardQuery(db_manager, self._dao)
         self._sync = SyncStateDAO(db_manager)
-        # 兼容字段：少量旧代码会读 repo._is_mysql / repo._has_fts
+        # 兼容字段：少量旧代码会读 repo._is_mysql
         self._is_mysql = self._dao._is_mysql
-        self._has_fts = self._dao._has_fts
         # lazy import 避免 tag_service 引入新依赖时产生循环
         from .tag_service import TagService
         self.tag_service = TagService(self)
@@ -236,8 +235,12 @@ class ClipboardRepository:
     def get_starred_unsynced(self, limit: int = 100) -> List[ClipboardItem]:
         return self._sync.get_starred_unsynced(limit)
 
-    def get_unsynced_items(self, limit: int = 20) -> List[ClipboardItem]:
-        return self._sync.get_unsynced_items(limit)
+    def get_unsynced_items(
+        self, limit: int = 20, *, min_id: int = 0, personal_only: bool = False
+    ) -> List[ClipboardItem]:
+        return self._sync.get_unsynced_items(
+            limit, min_id=min_id, personal_only=personal_only
+        )
 
     def get_unstarred_with_cloud_id(self, limit: int = 200) -> List[ClipboardItem]:
         return self._sync.get_unstarred_with_cloud_id(limit)

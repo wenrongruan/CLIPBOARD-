@@ -633,14 +633,13 @@ def test_logout_clears_legacy_plaintext_credential(monkeypatch):
     assert store["token"] == store["_secure_token"] == ""
 
 
-@pytest.mark.parametrize("has_fts", [True, False])
 @pytest.mark.parametrize("keyword, expected", [
     ("ock", "hello rocket world"), ("共享", "你好共享剪贴板"),
     ("剪", "你好共享剪贴板"), ("XYZ", "abcXYZdef"),
     ("100%", "value 100% literal"), ("_", "value_with_underscore"),
     ("!", "look!literal"), ('"rocket world"', "hello rocket world"),
 ])
-def test_substring_search_and_literal_wildcards_match_with_or_without_fts(repositories, has_fts, keyword, expected):
+def test_substring_search_and_literal_wildcards_match(repositories, keyword, expected):
     from core.models import TextClipboardItem
     _, meta = repositories
     for i, text in enumerate([
@@ -648,7 +647,6 @@ def test_substring_search_and_literal_wildcards_match_with_or_without_fts(reposi
         "value 100% literal", "value_with_underscore", "look!literal", "1000 distractor",
     ]):
         meta.add_item(TextClipboardItem(text_content=text, preview=text, content_hash=f"hash-{i}", device_id="d"))
-    meta._query._has_fts = has_fts
     items, total = meta.search_by_keyword(keyword)
     assert total == 1
     assert [item.text_content for item in items] == [expected]

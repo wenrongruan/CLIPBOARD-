@@ -3,6 +3,8 @@ import time
 
 import Quartz as q
 
+from .permission import CachedGrant
+
 TAG = 0x53434C41
 # macOS hardware key code -> platform-neutral Windows virtual key.
 VK = dict(enumerate([
@@ -46,12 +48,14 @@ class Mac:
         self.physical_mods = set()
         self.last_click = None
         self.pointer = None
+        self._input_granted = CachedGrant(
+            lambda: q.CGPreflightListenEventAccess() and q.CGPreflightPostEventAccess())
 
     def available(self):
         session = q.CGSessionCopyCurrentDictionary()
         return bool(session and session.get("kCGSSessionOnConsoleKey", True)
                     and not session.get("CGSSessionScreenIsLocked", False)
-                    and q.CGPreflightListenEventAccess() and q.CGPreflightPostEventAccess()
+                    and self._input_granted()
                     and (self.tap is None or q.CGEventTapIsEnabled(self.tap)))
 
     def start(self, capture, failed):

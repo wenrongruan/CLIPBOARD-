@@ -6,12 +6,49 @@ import logging
 import threading
 import weakref
 from pathlib import Path
-from typing import Optional, Callable, Any
+from typing import Callable, Any
 from contextlib import contextmanager
 
 from .base_database import AbstractDatabaseManager
 
 logger = logging.getLogger(__name__)
+
+
+# 建表与 v4 迁移共用。
+_CLOUD_FILES_DDL = """
+    CREATE TABLE IF NOT EXISTS cloud_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        cloud_id INTEGER UNIQUE,
+        name TEXT NOT NULL,
+        original_path TEXT,
+        local_path TEXT,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        mime_type TEXT,
+        content_sha256 TEXT NOT NULL,
+        mtime INTEGER NOT NULL,
+        device_id TEXT NOT NULL,
+        device_name TEXT,
+        created_at INTEGER NOT NULL,
+        is_deleted INTEGER NOT NULL DEFAULT 0,
+        sync_state TEXT NOT NULL DEFAULT 'pending',
+        last_error TEXT,
+        bookmark BLOB
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_files_sync_state ON cloud_files(sync_state);
+    CREATE INDEX IF NOT EXISTS idx_files_cloud_id ON cloud_files(cloud_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_files_sha_not_deleted
+        ON cloud_files(content_sha256) WHERE is_deleted = 0;
+
+    CREATE TABLE IF NOT EXISTS cloud_file_upload_parts (
+        file_id INTEGER NOT NULL,
+        part_number INTEGER NOT NULL,
+        etag TEXT,
+        uploaded_at INTEGER,
+        PRIMARY KEY (file_id, part_number),
+        FOREIGN KEY (file_id) REFERENCES cloud_files(id) ON DELETE CASCADE
+    );
+"""
 
 
 class _ConnectionLifetime:
@@ -45,66 +82,7 @@ class DatabaseManager(AbstractDatabaseManager):
         key TEXT PRIMARY KEY,
         value TEXT
     );
-
-    CREATE TABLE IF NOT EXISTS cloud_files (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        cloud_id INTEGER UNIQUE,
-        name TEXT NOT NULL,
-        original_path TEXT,
-        local_path TEXT,
-        size_bytes INTEGER NOT NULL DEFAULT 0,
-        mime_type TEXT,
-        content_sha256 TEXT NOT NULL,
-        mtime INTEGER NOT NULL,
-        device_id TEXT NOT NULL,
-        device_name TEXT,
-        created_at INTEGER NOT NULL,
-        is_deleted INTEGER NOT NULL DEFAULT 0,
-        sync_state TEXT NOT NULL DEFAULT 'pending',
-        last_error TEXT,
-        bookmark BLOB
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_files_sync_state ON cloud_files(sync_state);
-    CREATE INDEX IF NOT EXISTS idx_files_cloud_id ON cloud_files(cloud_id);
-    CREATE UNIQUE INDEX IF NOT EXISTS uq_files_sha_not_deleted
-        ON cloud_files(content_sha256) WHERE is_deleted = 0;
-
-    CREATE TABLE IF NOT EXISTS cloud_file_upload_parts (
-        file_id INTEGER NOT NULL,
-        part_number INTEGER NOT NULL,
-        etag TEXT,
-        uploaded_at INTEGER,
-        PRIMARY KEY (file_id, part_number),
-        FOREIGN KEY (file_id) REFERENCES cloud_files(id) ON DELETE CASCADE
-    );
-    """
-
-    CREATE_FTS_SQL = """
-    CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_fts USING fts5(
-        text_content,
-        preview,
-        content='clipboard_items',
-        content_rowid='id'
-    );
-
-    CREATE TRIGGER IF NOT EXISTS clipboard_ai AFTER INSERT ON clipboard_items BEGIN
-        INSERT INTO clipboard_fts(rowid, text_content, preview)
-        VALUES (new.id, new.text_content, new.preview);
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS clipboard_ad AFTER DELETE ON clipboard_items BEGIN
-        INSERT INTO clipboard_fts(clipboard_fts, rowid, text_content, preview)
-        VALUES ('delete', old.id, old.text_content, old.preview);
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS clipboard_au AFTER UPDATE ON clipboard_items BEGIN
-        INSERT INTO clipboard_fts(clipboard_fts, rowid, text_content, preview)
-        VALUES ('delete', old.id, old.text_content, old.preview);
-        INSERT INTO clipboard_fts(rowid, text_content, preview)
-        VALUES (new.id, new.text_content, new.preview);
-    END;
-    """
+    """ + _CLOUD_FILES_DDL
 
     def __init__(self, db_path: str):
         self.db_path = db_path
@@ -134,6 +112,7 @@ class DatabaseManager(AbstractDatabaseManager):
             conn.execute("PRAGMA journal_mode=WAL")
             # 创建主表和索引
             conn.executescript(self.CREATE_TABLE_SQL)
+            self._remove_fts(conn)
 
             # 添加复合索引用于同步与热点查询优化
             conn.execute(
@@ -142,6 +121,12 @@ class DatabaseManager(AbstractDatabaseManager):
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_starred_created ON clipboard_items(is_starred, created_at DESC)"
             )
+            # 供类型筛选排序与图片 preview 搜索使用。两者所需的 created_at / preview
+            # 都存在 image_data 之后，不走覆盖索引就要读完每张图的溢出页。
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_type_created_preview "
+                "ON clipboard_items(content_type, created_at DESC, id DESC, preview)"
+            )
 
             # Schema 迁移: v1 → v2，新增 cloud_id 字段
             self._migrate_schema(conn)
@@ -149,17 +134,6 @@ class DatabaseManager(AbstractDatabaseManager):
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_cloud_created ON clipboard_items(cloud_id, created_at DESC)"
             )
-
-            # 检查是否需要创建FTS表
-            cursor = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='clipboard_fts'"
-            )
-            if cursor.fetchone() is None:
-                try:
-                    conn.executescript(self.CREATE_FTS_SQL)
-                except sqlite3.OperationalError as e:
-                    # FTS5可能不可用，记录警告但继续
-                    logger.warning(f"FTS5不可用，搜索功能将使用LIKE: {e}")
 
             conn.commit()
         if os.name != "nt" and self.db_path != ":memory:":
@@ -174,11 +148,40 @@ class DatabaseManager(AbstractDatabaseManager):
         self._run_file_migrations()
         self._migrate_space_hash_uniqueness()
 
+    _FTS_TRIGGERS = ("clipboard_ai", "clipboard_ad", "clipboard_au")
+
+    def _remove_fts(self, conn) -> None:
+        """删除不再使用的全文索引及其触发器，并留下同名的空占位表。
+
+        搜索统一走 LIKE，索引却在每次写入时都要维护。占位表不能省：多台设备可共用
+        一个库文件，旧版本发现没有 clipboard_fts 会重建一个不含已有条目的索引和触发器，
+        之后收藏或删除旧条目就报 database disk image is malformed。
+        """
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'clipboard_fts'"
+        ).fetchone()
+        if row and not row[0].upper().startswith("CREATE VIRTUAL TABLE"):
+            return
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._replace_fts_with_placeholder(conn)
+            conn.commit()
+        except sqlite3.OperationalError as e:
+            # 库被其他设备占用等情况：索引与触发器原样保留，仍然自洽，下次启动再试。
+            conn.rollback()
+            logger.warning(f"移除全文索引失败，下次启动重试: {e}")
+
+    def _replace_fts_with_placeholder(self, conn) -> None:
+        for name in self._FTS_TRIGGERS:
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+        conn.execute("DROP TABLE IF EXISTS clipboard_fts")
+        conn.execute("CREATE TABLE clipboard_fts (removed INTEGER)")
+
     def _migrate_space_hash_uniqueness(self) -> None:
         """Replace the global hash constraint with one scoped to each space.
 
         SQLite cannot drop an inline UNIQUE constraint, so rebuild the table in
-        one transaction and restore its indexes and FTS objects afterwards.
+        one transaction and restore its indexes and triggers afterwards.
         """
         with self.get_connection() as conn:
             row = conn.execute(
@@ -191,13 +194,11 @@ class DatabaseManager(AbstractDatabaseManager):
                 "SELECT sql FROM sqlite_master WHERE type = 'index' "
                 "AND tbl_name = 'clipboard_items' AND sql IS NOT NULL"
             )]
-            fts_row = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' "
-                "AND name = 'clipboard_fts'"
-            ).fetchone()
+            # _remove_fts 可能因库被占用而跳过，这里不能把全文索引的触发器再恢复出来。
             triggers = [r[0] for r in conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
-                "AND tbl_name = 'clipboard_items' AND sql IS NOT NULL"
+                "AND tbl_name = 'clipboard_items' AND sql IS NOT NULL "
+                "AND name NOT IN (?, ?, ?)", self._FTS_TRIGGERS,
             )]
             sequence_row = conn.execute(
                 "SELECT seq FROM sqlite_sequence WHERE name = 'clipboard_items'"
@@ -211,10 +212,7 @@ class DatabaseManager(AbstractDatabaseManager):
                 conn.execute("PRAGMA foreign_keys=OFF")
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                for name in ("clipboard_ai", "clipboard_ad", "clipboard_au"):
-                    conn.execute(f"DROP TRIGGER IF EXISTS {name}")
-                if fts_row:
-                    conn.execute("DROP TABLE clipboard_fts")
+                self._replace_fts_with_placeholder(conn)
                 conn.execute("""
                     CREATE TABLE clipboard_items_v5_temp (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -261,14 +259,8 @@ class DatabaseManager(AbstractDatabaseManager):
                     "CREATE INDEX IF NOT EXISTS idx_space_created_id "
                     "ON clipboard_items(space_id, created_at DESC, id DESC)"
                 )
-                if fts_row:
-                    conn.execute(fts_row[0])
                 for sql in triggers:
                     conn.execute(sql)
-                if fts_row:
-                    conn.execute(
-                        "INSERT INTO clipboard_fts(clipboard_fts) VALUES ('rebuild')"
-                    )
                 conn.execute(
                     "INSERT OR REPLACE INTO app_meta (key, value) "
                     "VALUES ('schema_version', '5')"
@@ -333,40 +325,7 @@ class DatabaseManager(AbstractDatabaseManager):
         if current_version < 4:
             # CREATE_TABLE_SQL 在 _init_database 已用 IF NOT EXISTS 建表，此处
             # 兜底一次是为了 MySQL 兼容层的迁移路径能复用同一份 DDL。
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS cloud_files (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    cloud_id INTEGER UNIQUE,
-                    name TEXT NOT NULL,
-                    original_path TEXT,
-                    local_path TEXT,
-                    size_bytes INTEGER NOT NULL DEFAULT 0,
-                    mime_type TEXT,
-                    content_sha256 TEXT NOT NULL,
-                    mtime INTEGER NOT NULL,
-                    device_id TEXT NOT NULL,
-                    device_name TEXT,
-                    created_at INTEGER NOT NULL,
-                    is_deleted INTEGER NOT NULL DEFAULT 0,
-                    sync_state TEXT NOT NULL DEFAULT 'pending',
-                    last_error TEXT,
-                    bookmark BLOB
-                );
-                CREATE INDEX IF NOT EXISTS idx_files_sync_state ON cloud_files(sync_state);
-                CREATE INDEX IF NOT EXISTS idx_files_cloud_id ON cloud_files(cloud_id);
-                CREATE UNIQUE INDEX IF NOT EXISTS uq_files_sha_not_deleted
-                    ON cloud_files(content_sha256) WHERE is_deleted = 0;
-                CREATE TABLE IF NOT EXISTS cloud_file_upload_parts (
-                    file_id INTEGER NOT NULL,
-                    part_number INTEGER NOT NULL,
-                    etag TEXT,
-                    uploaded_at INTEGER,
-                    PRIMARY KEY (file_id, part_number),
-                    FOREIGN KEY (file_id) REFERENCES cloud_files(id) ON DELETE CASCADE
-                );
-                """
-            )
+            conn.executescript(_CLOUD_FILES_DDL)
             conn.execute(
                 "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('schema_version', '4')"
             )

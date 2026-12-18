@@ -189,7 +189,7 @@ class TagService:
         """为 item 打标签，不存在的 tag_name 自动创建。返回 tag_id 列表。
 
         不会清除原有标签（append 语义）；若需要 replace 请由上层先删再打。
-        使用 INSERT OR IGNORE 保证 (item_id, tag_id) 幂等。
+        add_tags_to_item 忽略已存在的绑定，重复调用幂等。
         """
         if not tag_names:
             return []
@@ -216,19 +216,7 @@ class TagService:
                         raise
             tag_ids.append(existing.id)
 
-        now = _now_ms()
-        is_mysql = getattr(self._db, "is_mysql", False)
-        sql = (
-            "INSERT IGNORE INTO clipboard_tags (item_id, tag_id, created_at) VALUES (?, ?, ?)"
-            if is_mysql
-            else "INSERT OR IGNORE INTO clipboard_tags (item_id, tag_id, created_at) VALUES (?, ?, ?)"
-        )
-
-        def op(conn):
-            for tid in tag_ids:
-                self._db.execute_write(conn, sql, (item_id, tid, now))
-
-        self._db.execute_with_retry(op)
+        self._repo.add_tags_to_item(item_id, tag_ids)
         return tag_ids
 
     # ========== internal ==========

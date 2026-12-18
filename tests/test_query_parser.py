@@ -1,6 +1,6 @@
 """``core.query_parser`` 的单元测试。
 
-覆盖 tokenize、每种 filter、否定、错误分支以及 ``fts_match_expression`` 的拼装规则。
+覆盖 tokenize、每种 filter、否定和错误分支。
 """
 
 from __future__ import annotations
@@ -327,55 +327,3 @@ def test_tag_with_quoted_value_raises():
     然后 filter 值含引号字符被视为非法空格（实际含 ``"`` 和内部空格）→ 报错。"""
     with pytest.raises(QueryParseError):
         parse('tag:"my tag"')
-
-
-# ---------------------------------------------------------------------------
-# fts_match_expression()
-# ---------------------------------------------------------------------------
-
-
-def test_fts_expression_empty():
-    assert QuerySpec().fts_match_expression() == ""
-
-
-def test_fts_expression_single_keyword():
-    spec = parse("python")
-    assert spec.fts_match_expression() == "python*"
-
-
-def test_fts_expression_multiple_keywords_space_joined():
-    spec = parse("python code")
-    assert spec.fts_match_expression() == "python* code*"
-
-
-def test_fts_expression_phrase_wrapped_in_quotes():
-    spec = parse('"hello world"')
-    assert spec.fts_match_expression() == '"hello world"'
-
-
-def test_fts_expression_phrase_plus_keyword():
-    spec = parse('"hello world" python')
-    # phrases 先于 keywords
-    assert spec.fts_match_expression() == '"hello world" python*'
-
-
-def test_fts_expression_escapes_inner_quote():
-    spec = QuerySpec(exact_phrases=['he said "hi"'])
-    assert spec.fts_match_expression() == '"he said ""hi"""'
-
-
-def test_fts_expression_preserves_prefix_star():
-    spec = parse("py*")
-    assert spec.fts_match_expression() == "py*"
-
-
-def test_fts_expression_quotes_keyword_with_special_chars():
-    # 含点号等特殊字符会被 FTS5 视为语法字符 → 加引号保护
-    spec = QuerySpec(keywords=["foo.bar"])
-    assert spec.fts_match_expression() == '"foo.bar"'
-
-
-def test_fts_expression_filters_do_not_leak_into_match():
-    """filters 不应进入 FTS 表达式，只有 keywords/phrases 会。"""
-    spec = parse("tag:work python")
-    assert spec.fts_match_expression() == "python*"

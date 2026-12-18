@@ -62,18 +62,8 @@ def compute_encoded_size(src_w: int, src_h: int, quality: str = DEFAULT_QUALITY)
 
 def frame_changed(prev: Optional[bytes], curr: bytes | bytearray | memoryview) -> bool:
     """Fast change detector for raw BGRA buffers (skips encoding identical static frames)."""
-    if prev is None or len(prev) != len(curr):
-        return True
-    mv_prev = memoryview(prev)
-    mv_curr = memoryview(curr)
-    total = len(mv_curr)
-    # Sample 32 stripes first so motion returns True in microseconds.
-    if total >= 8192:
-        step = total // 32
-        for off in range(0, total - 128, step):
-            if mv_prev[off : off + 128] != mv_curr[off : off + 128]:
-                return True
-    return mv_prev != mv_curr
+    # bytes 之间的比较走 memcmp；memoryview 比较是逐元素的，静止的 Retina 画面会慢几十倍。
+    return prev is None or prev != curr
 
 
 def _encoder_candidates() -> list[tuple[str, dict[str, str]]]:
@@ -200,7 +190,7 @@ class H264Encoder:
 
 
 class H264Decoder:
-    """Low-latency Annex-B H.264 decoder outputting RGB24 buffers / QImages."""
+    """Low-latency Annex-B H.264 decoder outputting packed RGB buffers."""
 
     def __init__(self) -> None:
         if not CODEC_AVAILABLE:
@@ -216,7 +206,9 @@ class H264Decoder:
         ctx.open()
         self._ctx = ctx
 
-    def decode_rgb(self, payload: bytes) -> list[tuple[bytes, int, int, int]]:
+    def decode_rgb(
+        self, payload: bytes, pixel_format: str = "rgb24"
+    ) -> list[tuple[bytes, int, int, int]]:
         if self._ctx is None:
             raise RuntimeError("Decoder closed")
         packet = av.Packet(payload)
@@ -226,7 +218,7 @@ class H264Decoder:
             w, h = int(frame.width), int(frame.height)
             if w <= 0 or h <= 0 or w > MAX_DECODE_DIM or h > MAX_DECODE_DIM or w * h > MAX_DECODE_PIXELS:
                 raise ValueError(f"Decoded frame dimensions out of range ({w}x{h})")
-            rgb = frame.reformat(format="rgb24")
+            rgb = frame.reformat(format=pixel_format)
             plane = rgb.planes[0]
             result.append((bytes(plane), int(rgb.width), int(rgb.height), int(plane.line_size)))
         return result
@@ -564,6 +556,39 @@ class VideoDecodeWorker(threading.Thread):
         if should_request:
             self._on_request_keyframe()
 
+    def _route_packet(self, stream_id: int, is_kf: bool) -> tuple[bool, bool, bool]:
+        """Update stream state for one packet; return (skip, reset decoder, needs keyframe)."""
+        do_reset = False
+        with self._slot_lock:
+            expected = self._expected_stream_id
+            active = self._active_stream_id
+            if self._reset_pending:
+                do_reset = True
+                self._reset_pending = False
+                self._need_keyframe = True
+                self._active_stream_id = None
+                active = None
+            if expected is not None and stream_id != expected:
+                # Allow early arrival of a newer stream's IDR (and its subsequent frames)
+                # when the aux video packet beats screen_meta over the control channel.
+                if not (_is_newer_stream(stream_id, expected) and (is_kf or active == stream_id)):
+                    return True, do_reset, False
+                if active != stream_id:
+                    do_reset = True
+                    self._active_stream_id = stream_id
+                    self._need_keyframe = True
+            elif active is not None and stream_id != active:
+                do_reset = True
+                self._active_stream_id = stream_id
+                self._need_keyframe = True
+            elif active is None:
+                self._active_stream_id = stream_id
+
+            need_kf = self._need_keyframe
+            if need_kf and is_kf:
+                self._need_keyframe = False
+            return False, do_reset, need_kf
+
     def run(self) -> None:
         from PySide6.QtGui import QImage
 
@@ -576,10 +601,11 @@ class VideoDecodeWorker(threading.Thread):
             decoder = self._decoder_factory()
             while not self._stop_event.is_set():
                 with self._queue_cond:
+                    # 入队与 stop() 都在同一把锁内 notify，静止画面期间无需定时唤醒。
+                    while not self._queue and not self._stop_event.is_set():
+                        self._queue_cond.wait()
                     if not self._queue:
-                        self._queue_cond.wait(timeout=0.2)
-                    if not self._queue:
-                        continue
+                        return
                     item = self._queue.pop(0)
                 tag = item[0]
                 if tag == "stop":
@@ -587,40 +613,7 @@ class VideoDecodeWorker(threading.Thread):
                 _, stream_id, flags, _pts_ms, payload = item
                 is_kf = bool(flags & FLAG_KEYFRAME)
 
-                do_reset = False
-                need_kf = False
-                skip = False
-                with self._slot_lock:
-                    expected = self._expected_stream_id
-                    active = self._active_stream_id
-                    if self._reset_pending:
-                        do_reset = True
-                        self._reset_pending = False
-                        self._need_keyframe = True
-                        self._active_stream_id = None
-                        active = None
-                    if expected is not None and stream_id != expected:
-                        # Allow early arrival of a newer stream's IDR (and its subsequent frames)
-                        # when the aux video packet beats screen_meta over the control channel.
-                        if _is_newer_stream(stream_id, expected) and (is_kf or active == stream_id):
-                            if active != stream_id:
-                                do_reset = True
-                                self._active_stream_id = stream_id
-                                self._need_keyframe = True
-                        else:
-                            skip = True
-                    elif active is not None and stream_id != active:
-                        do_reset = True
-                        self._active_stream_id = stream_id
-                        self._need_keyframe = True
-                    elif active is None:
-                        self._active_stream_id = stream_id
-
-                    if not skip:
-                        need_kf = self._need_keyframe
-                        if need_kf and is_kf:
-                            self._need_keyframe = False
-
+                skip, do_reset, need_kf = self._route_packet(stream_id, is_kf)
                 if skip:
                     continue
                 if do_reset:
@@ -629,7 +622,8 @@ class VideoDecodeWorker(threading.Thread):
                     self._maybe_request_keyframe()
                     continue
                 try:
-                    decoded = decoder.decode_rgb(payload)
+                    # BGRA 与 Qt 栅格后端的原生格式一致，转换与绘制都比 RGB24 快。
+                    decoded = decoder.decode_rgb(payload, "bgra")
                 except Exception as exc:
                     logger.debug("LAN H.264 decode error (%s)", type(exc).__name__)
                     decoder.reset()
@@ -639,9 +633,9 @@ class VideoDecodeWorker(threading.Thread):
                     continue
                 if not decoded:
                     continue
-                rgb_bytes, width, height, line_size = decoded[-1]
+                pixels, width, height, line_size = decoded[-1]
                 # Deep-copy into Qt-owned QImage before crossing thread boundary.
-                img = QImage(rgb_bytes, width, height, line_size, QImage.Format_RGB888).copy()
+                img = QImage(pixels, width, height, line_size, QImage.Format_RGB32).copy()
                 fps_frames += len(decoded)
                 now = time.monotonic()
                 dt = now - fps_window_start

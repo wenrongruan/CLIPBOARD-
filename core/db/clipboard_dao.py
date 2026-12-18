@@ -14,21 +14,9 @@ import time
 from typing import List, Optional
 
 from ..base_database import AbstractDatabaseManager
-from ..models import ClipboardItem
+from ..models import ITEM_INSERT_COLUMNS, ClipboardItem
 
 logger = logging.getLogger(__name__)
-
-# pymysql 在纯 SQLite 部署中可能未安装，兜底为不存在的占位异常，避免 import 失败。
-try:
-    import pymysql  # type: ignore
-
-    _PyMySQLIntegrityError = pymysql.err.IntegrityError  # type: ignore[attr-defined]
-except ImportError:
-    class _PyMySQLIntegrityError(Exception):
-        pass
-
-# 用于 except 元组：两个后端的 UNIQUE 冲突都会落在这里。
-_INTEGRITY_ERRORS: tuple = (sqlite3.IntegrityError, _PyMySQLIntegrityError)
 
 
 class ClipboardDAO:
@@ -49,28 +37,27 @@ class ClipboardDAO:
         "created_at, is_starred, cloud_id, "
         "space_id, source_app, source_title"
     )
+    _INSERT_SQL = (
+        f"INSERT INTO clipboard_items ({', '.join(ITEM_INSERT_COLUMNS)}) "
+        f"VALUES ({', '.join('?' * len(ITEM_INSERT_COLUMNS))})"
+    )
 
     def __init__(self, db_manager: AbstractDatabaseManager):
         self.db = db_manager
         # 仅保留方言标识，SQL 执行全部委托给 db_manager
         self._is_mysql = db_manager.is_mysql
-        self._has_fts = self._detect_fts()
 
-    def _detect_fts(self) -> bool:
-        """检测 FTS5 表是否存在（仅 SQLite 适用）"""
-        if self._is_mysql:
-            return False
-        try:
-            def operation(conn):
-                row = self.db.fetch_one(
-                    conn,
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='clipboard_fts'",
-                )
-                return row is not None
-            return self.db.execute_read(operation)
-        except Exception as e:
-            logger.debug(f"FTS 检测失败: {e}")
-            return False
+    def _integrity_errors(self) -> tuple:
+        """当前后端的 UNIQUE 冲突异常，供 except 子句使用。
+
+        Why 不在模块顶层 import pymysql：它会连带加载 cryptography 和 ssl，
+        拖慢每个 SQLite 用户的启动。except 表达式只在真有异常时才求值，
+        而 MySQL 后端此时必然已加载过 pymysql。
+        """
+        if not self._is_mysql:
+            return (sqlite3.IntegrityError,)
+        import pymysql
+        return (pymysql.err.IntegrityError,)
 
     # 方言透明的短别名，保持方法体的可读性。
     # Query/SyncStateDAO 也通过 self._dao._fetchone 等访问这些 helper。
@@ -86,28 +73,36 @@ class ClipboardDAO:
     def _scalar(self, conn, sql: str, params: tuple = (), default=0):
         return self.db.fetch_scalar(conn, sql, params, default)
 
+    def _page_sql(self, where_sql: str, order_by: str) -> str:
+        """分页读取条目（不含完整图片）的 SQL，参数为 where 参数 + (limit, offset)。
+
+        Why SQLite 先在子查询里定位 id：image_data 排在 preview / device_id /
+        created_at 之前，SQLite 读这些列要逐页走完整张图的溢出页链；直接分页还会
+        把 OFFSET 跳过的行连同正文搬进排序器。子查询通常只走覆盖索引，
+        整行只读最终这一页。MySQL 不支持 IN 子查询带 LIMIT，且大字段本就行外存储。
+        """
+        where = f" WHERE {where_sql}" if where_sql else ""
+        tail = f" ORDER BY {order_by} LIMIT ? OFFSET ?"
+        select = f"SELECT {self._SELECT_FIELDS_NO_IMAGE} FROM clipboard_items"
+        if self._is_mysql:
+            return f"{select}{where}{tail}"
+        return (
+            f"{select} WHERE id IN (SELECT id FROM clipboard_items{where}{tail}) "
+            f"ORDER BY {order_by}"
+        )
+
     # ------------------------------------------------------------------
     # CRUD: clipboard_items
     # ------------------------------------------------------------------
 
     def add_item(self, item: ClipboardItem) -> int:
         def operation(conn) -> int:
-            # v3.4: 列数从 10 增加到 13（追加 space_id / source_app / source_title）
-            # 必须和 ClipboardItem.to_db_tuple() 的列顺序一一对应
-            sql = """
-                INSERT INTO clipboard_items (
-                    content_type, text_content, image_data, image_thumbnail,
-                    content_hash, preview, device_id, device_name,
-                    created_at, is_starred,
-                    space_id, source_app, source_title
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-            _, lastrowid = self._execute_write(conn, sql, item.to_db_tuple())
+            _, lastrowid = self._execute_write(conn, self._INSERT_SQL, item.to_db_tuple())
             return lastrowid
 
         try:
             return self.db.execute_with_retry(operation)
-        except _INTEGRITY_ERRORS:
+        except self._integrity_errors():
             # 只允许把同一空间的 hash 冲突视为重复。若返回另一空间的 id，
             # 云同步会把团队 cloud_id 回填到个人记录，随后可能误删团队条目。
             existing = self.get_existing_hashes(
@@ -243,41 +238,30 @@ class ClipboardDAO:
         updates: dict = {}
         hash_source = None
 
+        if content_type is not None:
+            updates["content_type"] = content_type
+        # 明确指定类型时清空另一类载荷，并忽略与该类型不符的入参。
         if content_type == "text":
-            updates["content_type"] = "text"
             updates["image_data"] = None
             updates["image_thumbnail"] = None
-            if text_content is not None:
-                updates["text_content"] = text_content
-                updates["preview"] = text_content[:100] if text_content else ""
-                hash_source = text_content
+            image_data = None
         elif content_type == "image":
-            updates["content_type"] = "image"
             updates["text_content"] = None
             updates["preview"] = ""
-            if image_data is not None:
-                updates["image_data"] = image_data
-                hash_source = image_data
-                try:
-                    from utils.image_utils import create_thumbnail
-                    updates["image_thumbnail"] = create_thumbnail(image_data)
-                except Exception:
-                    updates["image_thumbnail"] = None
-        else:
-            if content_type is not None:
-                updates["content_type"] = content_type
-            if text_content is not None:
-                updates["text_content"] = text_content
-                updates["preview"] = text_content[:100] if text_content else ""
-                hash_source = text_content
-            if image_data is not None:
-                updates["image_data"] = image_data
-                hash_source = image_data
-                try:
-                    from utils.image_utils import create_thumbnail
-                    updates["image_thumbnail"] = create_thumbnail(image_data)
-                except Exception:
-                    updates["image_thumbnail"] = None
+            text_content = None
+
+        if text_content is not None:
+            updates["text_content"] = text_content
+            updates["preview"] = text_content[:100]
+            hash_source = text_content
+        if image_data is not None:
+            updates["image_data"] = image_data
+            hash_source = image_data
+            try:
+                from utils.image_utils import create_thumbnail
+                updates["image_thumbnail"] = create_thumbnail(image_data)
+            except Exception:
+                updates["image_thumbnail"] = None
 
         if hash_source is not None:
             updates["content_hash"] = compute_content_hash(hash_source)
@@ -292,7 +276,7 @@ class ClipboardDAO:
             try:
                 rowcount, _ = self._execute_write(conn, sql, params)
                 return rowcount > 0
-            except _INTEGRITY_ERRORS as exc:
+            except self._integrity_errors() as exc:
                 logger.warning("更新条目内容触发内容哈希唯一冲突 (id=%s): %s", item_id, exc)
                 return False
 
@@ -311,14 +295,10 @@ class ClipboardDAO:
         self, since_id: int, exclude_device_id: str
     ) -> List[ClipboardItem]:
         def operation(conn) -> List[ClipboardItem]:
-            sql = f"""
-                SELECT {self._SELECT_FIELDS_NO_IMAGE}
-                FROM clipboard_items
-                WHERE id > ? AND device_id != ?
-                ORDER BY id ASC
-                LIMIT 100
-            """
-            rows = self._fetchall(conn, sql, (since_id, exclude_device_id))
+            # 每秒轮询一次。游标不随本机条目推进，直接按 rowid 扫会反复读
+            # 本机累积图片的 BLOB 页；_page_sql 的子查询由 idx_id_device 覆盖。
+            sql = self._page_sql("id > ? AND device_id != ?", "id ASC")
+            rows = self._fetchall(conn, sql, (since_id, exclude_device_id, 100, 0))
             return [ClipboardItem.from_db_row(row) for row in rows]
 
         return self.db.execute_read(operation)

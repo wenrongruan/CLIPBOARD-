@@ -237,6 +237,15 @@ void main() {
       expect(find.text('已复制'), findsOneWidget);
     });
 
+    testWidgets('超长文本：列表只排版开头一段且不切断 emoji，复制仍是全文', (tester) async {
+      final text = '${'a' * 1999}😀${'b' * 50000}';
+      await pumpHistory(tester, [textItem(1, text)]);
+      expect(tester.widget<Text>(find.textContaining('aaa')).data, 'a' * 1999);
+      await tester.tap(find.textContaining('aaa'));
+      await tester.pumpAndSettle();
+      expect(copied, [text]);
+    });
+
     testWidgets('验证码短信：出现「复制验证码」按钮，点击只复制数字', (tester) async {
       await pumpHistory(tester, [textItem(1, '【某某】您的验证码是 123456，5分钟内有效')]);
       expect(find.text('复制验证码 123456'), findsOneWidget);

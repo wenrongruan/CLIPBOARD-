@@ -132,11 +132,10 @@ def clear_account_scoped_state(
         )
         for mk in meta_keys:
             db.execute_write(conn, f"DELETE FROM app_meta WHERE {key_col} = ?", (mk,))
-        db.execute_write(
-            conn,
-            f"DELETE FROM app_meta WHERE {key_col} LIKE ?",
-            ("cloud_sync_cursor:%",),
-        )
+        for pattern in ("cloud_sync_cursor:%", "cloud_sync_image_retries:%"):
+            db.execute_write(
+                conn, f"DELETE FROM app_meta WHERE {key_col} LIKE ?", (pattern,),
+            )
 
         # 写入 upload floor
         db.execute_write(

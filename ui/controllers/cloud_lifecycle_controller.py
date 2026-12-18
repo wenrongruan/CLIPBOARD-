@@ -196,8 +196,6 @@ class CloudLifecycleController(QObject):
                 sidebar._space_service = getattr(parent, "space_service", None)
             if hasattr(sidebar, "refresh_spaces"):
                 sidebar.refresh_spaces()
-            if hasattr(sidebar, "_refresh_entitlement_ui"):
-                sidebar._refresh_entitlement_ui()
         except Exception as e:
             logger.debug(f"刷新侧边栏服务状态失败: {e}")
 

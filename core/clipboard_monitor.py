@@ -11,7 +11,7 @@ _IS_MACOS = platform.system() == "Darwin"
 _MACOS_FALLBACK_POLL_MS = 3000
 
 from PySide6.QtCore import QObject, Signal, Slot, QTimer, Qt, QMetaObject, Q_ARG
-from PySide6.QtGui import QClipboard, QImage
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
 from .models import ClipboardItem, TextClipboardItem, ImageClipboardItem
@@ -81,6 +81,7 @@ class ClipboardMonitor(QObject):
         self._last_text: Optional[str] = None
         self._last_image_hash: Optional[str] = None
         self._last_image_full_hash: Optional[str] = None
+        self._written_image_key: Optional[int] = None
         self._monitoring = False
         self._lan_write = False
         self._lan_revision = None
@@ -165,16 +166,19 @@ class ClipboardMonitor(QObject):
             self._poll_timer.stop()
             self._poll_timer.start(interval_ms)
 
+    def _stop_polling(self):
+        self._monitoring = False
+        self._poll_timer.stop()
+        if _IS_MACOS and self._signal_connected:
+            try:
+                self.clipboard.dataChanged.disconnect(self._poll_clipboard)
+            except (TypeError, RuntimeError):
+                pass
+            self._signal_connected = False
+
     def stop(self):
         if self._monitoring:
-            self._monitoring = False
-            self._poll_timer.stop()
-            if _IS_MACOS and self._signal_connected:
-                try:
-                    self.clipboard.dataChanged.disconnect(self._poll_clipboard)
-                except (TypeError, RuntimeError):
-                    pass
-                self._signal_connected = False
+            self._stop_polling()
             logger.info("剪贴板监控已停止")
         if not self._image_executor_stopped:
             # wait=False 避免与后台任务通过 QTimer 投递主线程产生死锁。
@@ -258,14 +262,7 @@ class ClipboardMonitor(QObject):
                 logger.error(
                     f"剪贴板监控连续失败 {self._consecutive_failures} 次，停止轮询"
                 )
-                self._poll_timer.stop()
-                if _IS_MACOS and self._signal_connected:
-                    try:
-                        self.clipboard.dataChanged.disconnect(self._poll_clipboard)
-                    except (TypeError, RuntimeError):
-                        pass
-                    self._signal_connected = False
-                self._monitoring = False
+                self._stop_polling()
                 stop_msg = "剪贴板监控已停止，请重启应用或检查系统剪贴板权限"
                 self.monitor_stopped.emit(stop_msg)
                 self.error_occurred.emit(stop_msg)
@@ -364,6 +361,11 @@ class ClipboardMonitor(QObject):
         image = self.clipboard.image()
         if image.isNull():
             return
+        # Why: 自己写入剪贴板的图会再触发一次 dataChanged，Qt 返回的是同一份共享数据。
+        # cacheKey 相同即像素未变，_write_image 已登记过哈希，不必在主线程重算整图。
+        # 系统若转换过格式则 cacheKey 不同，照旧走下面的完整哈希比对。
+        if image.cacheKey() == self._written_image_key:
+            return
 
         width, height = image.width(), image.height()
         # 防止超大像素解压炸弹在主线程分配数百 MB RGBA 缓冲区
@@ -443,7 +445,6 @@ class ClipboardMonitor(QObject):
 
     def _threadsafe_emit_item_added(self, item) -> None:
         """线程安全 emit item_added：若已在主线程则直接发射，否则通过 QueuedConnection 投队列。"""
-        from PySide6.QtCore import QCoreApplication
         if threading.current_thread() is threading.main_thread():
             self.item_added.emit(item)
         else:
@@ -493,7 +494,9 @@ class ClipboardMonitor(QObject):
                 if generation is not None and generation != self._image_generation:
                     return False
 
-            self._persist_image(image_data, s, source_app_value, source_title_value)
+            self._persist_image(
+                image_data, s, source_app_value, source_title_value, decoded=pil_img
+            )
             return True
 
         except Exception as e:
@@ -531,8 +534,12 @@ class ClipboardMonitor(QObject):
         source_app_value: str = "",
         source_title_value: str = "",
         preview_prefix: str = "图片",
+        decoded=None,
     ) -> Optional[ImageClipboardItem]:
-        """图片入库的共享实现。剪贴板路径和 persist_image_bytes 都走这里。"""
+        """图片入库的共享实现。剪贴板路径和 persist_image_bytes 都走这里。
+
+        decoded: 调用方手上已有的 PIL Image，用来生成缩略图，省去把 image_data 再解码一遍。
+        """
         # 延迟导入：冷启动时不必加载 PIL / image_utils
         from utils.image_utils import create_thumbnail, get_image_size
 
@@ -569,7 +576,9 @@ class ClipboardMonitor(QObject):
 
         # 创建缩略图
         try:
-            thumbnail = create_thumbnail(image_data, THUMBNAIL_SIZE)
+            thumbnail = create_thumbnail(
+                image_data if decoded is None else decoded, THUMBNAIL_SIZE
+            )
         except Exception as e:
             logger.warning(f"创建缩略图失败: {e}")
             thumbnail = None
@@ -618,4 +627,5 @@ class ClipboardMonitor(QObject):
             self._last_image_full_hash = compute_content_hash(
                 self._rgba_bytes(rgba, rgba.width(), rgba.height(), rgba.bytesPerLine())
             )
+        self._written_image_key = image.cacheKey()
         self.clipboard.setImage(image)

@@ -13,6 +13,17 @@ typedef HapticCallback = Future<void> Function();
 Future<void> _defaultWrite(String text) => Clipboard.setData(ClipboardData(text: text));
 Future<void> _defaultHaptic() => HapticFeedback.lightImpact();
 
+/// 列表只显示 3 行，但排版引擎会处理整段文本（20 万字约 110ms，滚动时掉帧），所以先截断。
+/// 上限远大于任何屏幕 3 行能容纳的字数，显示效果不变。
+const _maxTileChars = 2000;
+
+String _tileText(String text) {
+  if (text.length <= _maxTileChars) return text;
+  // 不从代理对中间切开，否则 emoji 会变成乱码。
+  final splitsPair = (text.codeUnitAt(_maxTileChars - 1) & 0xFC00) == 0xD800;
+  return text.substring(0, splitsPair ? _maxTileChars - 1 : _maxTileChars);
+}
+
 class HistoryScreen extends StatefulWidget {
   const HistoryScreen({
     super.key,
@@ -335,7 +346,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      item.isImage ? '[图片]' : (item.textContent ?? item.preview),
+                      item.isImage ? '[图片]' : _tileText(item.textContent ?? item.preview),
                       maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.bodyLarge,

@@ -10,6 +10,8 @@ from config import IS_APPSTORE_BUILD, flush_settings, settings, update_settings
 from .control import Control, CTRL, META, backend
 
 logger = logging.getLogger(__name__)
+# screen_meta 线协议的字段顺序，收发两端共用。
+META_FIELDS = ("stream_id", "display_id", "src_w", "src_h", "enc_w", "enc_h", "fps", "codec")
 SUPPORTED = sys.platform in ("darwin", "win32") and not IS_APPSTORE_BUILD
 
 
@@ -105,6 +107,10 @@ class LanService(QObject):
         self.status = status
         self.changed.emit()
 
+    def _screen_changed(self):
+        self.changed.emit()
+        self.screen_state_changed.emit()
+
     def start(self, manual=False):
         self.stop()
         if self.stopping or not SUPPORTED:
@@ -174,28 +180,19 @@ class LanService(QObject):
                 else:
                     self.screen_permission_error = False
                     self._stop_screen_streamer(notify_reason="disabled")
-                    if self.control and self.control.window_active:
-                        self.control.release_window(notify=self.online)
+                    self.window_leave()
                 if self.online:
                     self._send_caps()
             if "lan_screen_quality" in changes:
                 self.screen_quality = options.lan_screen_quality
                 if self.online and options.lan_controller and self.video_decoder is not None:
                     self._send(["screen_config", self.screen_display_id, self.screen_quality])
-            self.changed.emit()
-            self.screen_state_changed.emit()
+            self._screen_changed()
             return
         if "lan_enabled" in changes:
             self.paused = False
-        if "lan_controller" in changes and not options.lan_controller and self.screen_window is not None:
-            self._closing_screen_window = True
-            try:
-                self.screen_window.clear_frame()
-                self.screen_window.hide()
-            except Exception:
-                pass
-            finally:
-                self._closing_screen_window = False
+        if "lan_controller" in changes and not options.lan_controller:
+            self._reset_screen_window(hide=True)
         self.start(manual=self.online and bool(options.lan_peer_cert))
 
     def connect_to(self, ip):
@@ -274,8 +271,7 @@ class LanService(QObject):
         if streamer is not None:
             self.screen_stream_state = "stopped" if notify_reason else "idle"
             self.screen_stream_reason = notify_reason or ""
-            self.changed.emit()
-            self.screen_state_changed.emit()
+            self._screen_changed()
 
     def _stop_video_decoder(self):
         self.retiring_screen = [w for w in self.retiring_screen if w.is_alive()]
@@ -295,7 +291,6 @@ class LanService(QObject):
             if self.screen_banner is None:
                 from ui.lan_screen_banner import LanScreenBanner
                 self.screen_banner = LanScreenBanner(self)
-            self.screen_banner.refresh()
             self.screen_banner.show_top_center()
         except Exception as exc:
             logger.debug("LAN screen banner unavailable (%s)", type(exc).__name__)
@@ -309,8 +304,7 @@ class LanService(QObject):
 
     def stop_screen_sharing(self):
         """Receiver-side action: immediately stop sharing and disable remote screen until re-enabled."""
-        if self.control and self.control.window_active:
-            self.control.release_window(notify=self.online)
+        self.window_leave()
         self._stop_screen_streamer(notify_reason="receiver_stopped")
         if not settings().lan_controller and settings().lan_screen:
             update_settings(lan_screen=False)
@@ -319,8 +313,22 @@ class LanService(QObject):
             self.screen_permission_error = False
             if self.online:
                 self._send_caps()
-            self.changed.emit()
-            self.screen_state_changed.emit()
+            self._screen_changed()
+
+    def _reset_screen_window(self, hide):
+        if self.screen_window is None or self._closing_screen_window:
+            return
+        self._closing_screen_window = True
+        try:
+            self.screen_window.clear_frame()
+            if hide:
+                self.screen_window.hide()
+            else:
+                self.screen_window.refresh_state()
+        except Exception:
+            pass
+        finally:
+            self._closing_screen_window = False
 
     def _present_screen_window(self):
         try:
@@ -374,8 +382,7 @@ class LanService(QObject):
         self._send(["screen_start", self.screen_display_id, self.screen_quality])
         self._present_screen_window()
 
-        self.changed.emit()
-        self.screen_state_changed.emit()
+        self._screen_changed()
         return True
 
     def close_screen_viewer(self, notify_peer=True):
@@ -389,15 +396,8 @@ class LanService(QObject):
         self.screen_stream_state = "idle"
         self.screen_stream_reason = ""
         self.screen_meta = {}
-        if self.screen_window is not None and not self._closing_screen_window:
-            self._closing_screen_window = True
-            try:
-                self.screen_window.clear_frame()
-                self.screen_window.hide()
-            finally:
-                self._closing_screen_window = False
-        self.changed.emit()
-        self.screen_state_changed.emit()
+        self._reset_screen_window(hide=True)
+        self._screen_changed()
 
     def set_screen_display(self, display_id):
         self.screen_display_id = str(display_id or "")
@@ -426,23 +426,25 @@ class LanService(QObject):
         if self.control and self.control.window_active:
             self.control.release_window(notify=self.online)
 
+    def _window_input_allowed(self, capability):
+        control = self.control
+        return bool(self.online and control and control.controller and control.window_active
+                    and getattr(control, capability) and not control.active)
+
     def send_window_move(self, nx, ny):
-        if not (self.online and self.control and self.control.controller
-                and self.control.window_active and self.control.mouse and not self.control.active):
+        if not self._window_input_allowed("mouse"):
             return
         nx = min(1.0, max(0.0, float(nx)))
         ny = min(1.0, max(0.0, float(ny)))
         self._send(["win_move", round(nx, 5), round(ny, 5)])
 
     def send_window_button(self, button, down):
-        if not (self.online and self.control and self.control.controller
-                and self.control.window_active and self.control.mouse and not self.control.active):
+        if not self._window_input_allowed("mouse"):
             return
         self._input(["win_button", int(button), bool(down)])
 
     def send_window_scroll(self, dx, dy):
-        if not (self.online and self.control and self.control.controller
-                and self.control.window_active and self.control.mouse and not self.control.active):
+        if not self._window_input_allowed("mouse"):
             return
         dx = max(-32768, min(32767, int(dx)))
         dy = max(-32768, min(32767, int(dy)))
@@ -450,8 +452,7 @@ class LanService(QObject):
             self._input(["win_scroll", dx, dy])
 
     def send_window_key(self, key, down):
-        if not (self.online and self.control and self.control.controller
-                and self.control.window_active and self.control.keyboard and not self.control.active):
+        if not self._window_input_allowed("keyboard"):
             return
         if not (8 <= int(key) <= 254):
             return
@@ -479,15 +480,7 @@ class LanService(QObject):
         self.screen_permission_error = False
         self._stop_screen_streamer(notify_reason=None)
         self._stop_video_decoder()
-        if self.screen_window is not None and not self._closing_screen_window:
-            self._closing_screen_window = True
-            try:
-                self.screen_window.clear_frame()
-                self.screen_window.refresh_state()
-            except Exception:
-                pass
-            finally:
-                self._closing_screen_window = False
+        self._reset_screen_window(hide=False)
         if self.bridge:
             self.bridge.close()
             self.bridge = None
@@ -670,20 +663,9 @@ class LanService(QObject):
             stream_id, display, enc_w, enc_h, fps, codec = value
             if self.control is not None:
                 self.control.stream_bounds = display.bounds
-            self.screen_meta = {
-                "stream_id": stream_id,
-                "display_id": display.id,
-                "src_w": display.width,
-                "src_h": display.height,
-                "enc_w": enc_w,
-                "enc_h": enc_h,
-                "fps": fps,
-                "codec": codec,
-            }
-            self._send([
-                "screen_meta", stream_id, display.id,
-                display.width, display.height, enc_w, enc_h, fps, codec,
-            ])
+            fields = (stream_id, display.id, display.width, display.height, enc_w, enc_h, fps, codec)
+            self.screen_meta = dict(zip(META_FIELDS, fields))
+            self._send(["screen_meta", *fields])
         elif event == "state":
             state, reason = value
             self.screen_stream_state = state
@@ -696,8 +678,7 @@ class LanService(QObject):
                 elif reason == "codec":
                     self.notice.emit("screen_dependency")
                 self._stop_screen_streamer(notify_reason=None)
-            self.changed.emit()
-            self.screen_state_changed.emit()
+            self._screen_changed()
 
     def _hook_failed(self):
         QTimer.singleShot(0, self, self._disable_input)
@@ -713,8 +694,7 @@ class LanService(QObject):
             self.permission_error = True
             self._send(["no_input"])
             self.notice.emit("permissions")
-            self.changed.emit()
-            self.screen_state_changed.emit()
+            self._screen_changed()
 
     def _tick(self):
         now = time.monotonic()
@@ -760,8 +740,7 @@ class LanService(QObject):
                 self._resume_paste(not self.failed_clip)
             if self.screen_banner is not None and self.screen_streaming:
                 self.screen_banner.refresh()
-            self.changed.emit()
-            self.screen_state_changed.emit()
+            self._screen_changed()
 
     def _return_ready(self, success):
         control = self.control
@@ -886,157 +865,182 @@ class LanService(QObject):
 
     def _message(self, msg):
         kind = msg[0]
-        if kind == "hello":
-            if self.greeted:
-                raise ValueError("Duplicate capabilities")
-            self.greeted = True
-            _, mac, mouse, keyboard, name = msg
-            if not all(type(flag) is bool for flag in (mac, mouse, keyboard)):
-                raise ValueError("Invalid capabilities")
-            s = update_settings(lan_peer_name="".join(c for c in name[:48] if c.isprintable()))
-            if self.control:
-                self.control.negotiate(mouse and s.lan_mouse, keyboard and s.lan_keyboard, mac)
-            self.changed.emit()
-        elif kind == "return_ready":
-            # Older peers have no handoff number.
-            if len(msg) == 2 or msg[2] == self.turn:
-                self._return_ready(msg[1] is True)
-        elif kind == "ack":
-            self._ack(msg[1], msg[2] is True)
-        elif kind == "caps":
-            caps = msg[1] if len(msg) >= 2 else None
-            if not isinstance(caps, dict):
-                raise ValueError("Invalid capabilities")
-            codecs = caps.get("codecs", [])
-            screen = caps.get("screen", False)
-            if not isinstance(codecs, list) or type(screen) is not bool:
-                raise ValueError("Invalid capabilities")
-            self.peer_screen_supported = "h264" in codecs
-            self.peer_screen_enabled = screen
-            if not screen and settings().lan_controller and self.video_decoder is not None:
-                self.screen_stream_state = "stopped"
-                self.screen_stream_reason = "disabled"
-                self._stop_video_decoder()
-            elif (
-                screen
-                and self.peer_screen_supported
-                and settings().lan_controller
-                and self.video_decoder is None
-                and self.screen_stream_state == "idle"
-                and self.screen_window is not None
-                and self.screen_window.isVisible()
-                and self._codec_available()
-            ):
-                # Auto-resume streaming if the viewer window stayed open across a reconnect.
-                self.open_screen_viewer()
-                return
-            self.changed.emit()
-            self.screen_state_changed.emit()
-        elif kind == "screen_start":
-            if settings().lan_controller or len(msg) < 3:
-                return
-            display_id, quality = msg[1], msg[2]
-            if not isinstance(display_id, str) or not isinstance(quality, str):
-                raise ValueError("Invalid screen_start")
-            self._start_screen_streamer(display_id[:64], quality[:32])
-        elif kind == "screen_stop":
-            if not settings().lan_controller:
-                self._stop_screen_streamer(notify_reason=None)
-        elif kind == "screen_config":
-            if settings().lan_controller or len(msg) < 3:
-                return
-            display_id, quality = msg[1], msg[2]
-            if not isinstance(display_id, str) or not isinstance(quality, str):
-                raise ValueError("Invalid screen_config")
-            if self.screen_streamer is not None:
-                self.screen_streamer.reconfigure(display_id=display_id[:64], quality=quality[:32])
-        elif kind == "screen_keyframe":
-            if not settings().lan_controller and self.screen_streamer is not None:
-                self.screen_streamer.request_keyframe()
-        elif kind == "screen_displays":
-            if not settings().lan_controller or len(msg) < 2 or not isinstance(msg[1], list):
-                return
-            from .screen import DisplayInfo
-            parsed = []
-            for item in msg[1][:16]:
-                parsed.append(DisplayInfo.from_dict(item))
-            self.peer_displays = parsed
-            self.screen_state_changed.emit()
-        elif kind == "screen_meta":
-            if not settings().lan_controller or len(msg) < 9:
-                return
-            _, stream_id, display_id, src_w, src_h, enc_w, enc_h, fps, codec = msg[:9]
-            if (
-                not all(type(v) is int for v in (stream_id, src_w, src_h, enc_w, enc_h, fps))
-                or not (0 <= stream_id <= 0xFFFF)
-                or not (1 <= src_w <= 32_768 and 1 <= src_h <= 32_768)
-                or not (1 <= enc_w <= 32_768 and 1 <= enc_h <= 32_768)
-                or not (1 <= fps <= 120)
-                or not isinstance(display_id, str)
-                or not isinstance(codec, str)
-            ):
-                raise ValueError("Invalid screen_meta")
-            if self.video_decoder is None:
-                return
-            display_id = display_id[:64]
-            self.screen_display_id = display_id
-            self.screen_meta = {
-                "stream_id": stream_id,
-                "display_id": display_id,
-                "src_w": src_w,
-                "src_h": src_h,
-                "enc_w": enc_w,
-                "enc_h": enc_h,
-                "fps": fps,
-                "codec": codec[:32],
-            }
-            self.video_decoder.set_stream(stream_id)
-            self.screen_state_changed.emit()
-        elif kind == "screen_state":
-            if not settings().lan_controller or len(msg) < 3:
-                return
-            state, reason = msg[1], msg[2]
-            if not isinstance(state, str) or not isinstance(reason, str):
-                raise ValueError("Invalid screen_state")
-            state = state[:32]
-            reason = reason[:32]
-            # Ignore stale in-flight streaming/paused notifications after the viewer was closed.
-            if self.video_decoder is None and state in ("streaming", "paused"):
-                return
-            self.screen_stream_state = state
-            self.screen_stream_reason = reason
-            if state in ("stopped", "error"):
-                if self.control and self.control.window_active:
-                    self.control.release_window(notify=False)
-                self._stop_video_decoder()
-                if reason == "receiver_stopped":
-                    self.notice.emit("screen_stopped_by_peer")
-            self.changed.emit()
-            self.screen_state_changed.emit()
-        elif kind == "no_input" and self.control:
-            self.pending_keys.clear()
-            self.control.release(False)
-            if self.control.window_active:
-                self.control.release_window(False)
-            self.control.negotiate(False, False, False)
-            self.changed.emit()
+        handler = self._MESSAGE_HANDLERS.get(kind)
+        if handler is not None:
+            handler(self, msg)
         elif kind != "ping" and self.control:
-            if (time.monotonic() - self.last_tick >= 3 or time.time() - self.wall_time >= 3
-                    or (kind in ("enter", "win_enter") and not self.control.native.available())):
-                self._end("offline")
+            self._receive_input(msg)
+
+    def _on_hello(self, msg):
+        if self.greeted:
+            raise ValueError("Duplicate capabilities")
+        self.greeted = True
+        _, mac, mouse, keyboard, name = msg
+        if not all(type(flag) is bool for flag in (mac, mouse, keyboard)):
+            raise ValueError("Invalid capabilities")
+        s = update_settings(lan_peer_name="".join(c for c in name[:48] if c.isprintable()))
+        if self.control:
+            self.control.negotiate(mouse and s.lan_mouse, keyboard and s.lan_keyboard, mac)
+        self.changed.emit()
+
+    def _on_return_ready(self, msg):
+        # Older peers have no handoff number.
+        if len(msg) == 2 or msg[2] == self.turn:
+            self._return_ready(msg[1] is True)
+
+    def _on_ack(self, msg):
+        self._ack(msg[1], msg[2] is True)
+
+    def _on_caps(self, msg):
+        caps = msg[1] if len(msg) >= 2 else None
+        if not isinstance(caps, dict):
+            raise ValueError("Invalid capabilities")
+        codecs = caps.get("codecs", [])
+        screen = caps.get("screen", False)
+        if not isinstance(codecs, list) or type(screen) is not bool:
+            raise ValueError("Invalid capabilities")
+        self.peer_screen_supported = "h264" in codecs
+        self.peer_screen_enabled = screen
+        if not screen and settings().lan_controller and self.video_decoder is not None:
+            self.screen_stream_state = "stopped"
+            self.screen_stream_reason = "disabled"
+            self._stop_video_decoder()
+        elif (
+            screen
+            and self.peer_screen_supported
+            and settings().lan_controller
+            and self.video_decoder is None
+            and self.screen_stream_state == "idle"
+            and self.screen_window is not None
+            and self.screen_window.isVisible()
+            and self._codec_available()
+        ):
+            # Auto-resume streaming if the viewer window stayed open across a reconnect.
+            self.open_screen_viewer()
+            return
+        self._screen_changed()
+
+    @staticmethod
+    def _screen_options(msg):
+        display_id, quality = msg[1], msg[2]
+        if not isinstance(display_id, str) or not isinstance(quality, str):
+            raise ValueError(f"Invalid {msg[0]}")
+        return display_id[:64], quality[:32]
+
+    def _on_screen_start(self, msg):
+        if settings().lan_controller or len(msg) < 3:
+            return
+        self._start_screen_streamer(*self._screen_options(msg))
+
+    def _on_screen_stop(self, msg):
+        if not settings().lan_controller:
+            self._stop_screen_streamer(notify_reason=None)
+
+    def _on_screen_config(self, msg):
+        if settings().lan_controller or len(msg) < 3:
+            return
+        display_id, quality = self._screen_options(msg)
+        if self.screen_streamer is not None:
+            self.screen_streamer.reconfigure(display_id=display_id, quality=quality)
+
+    def _on_screen_keyframe(self, msg):
+        if not settings().lan_controller and self.screen_streamer is not None:
+            self.screen_streamer.request_keyframe()
+
+    def _on_screen_displays(self, msg):
+        if not settings().lan_controller or len(msg) < 2 or not isinstance(msg[1], list):
+            return
+        from .screen import DisplayInfo
+        self.peer_displays = [DisplayInfo.from_dict(item) for item in msg[1][:16]]
+        self.screen_state_changed.emit()
+
+    def _on_screen_meta(self, msg):
+        if not settings().lan_controller or len(msg) < 9:
+            return
+        _, stream_id, display_id, src_w, src_h, enc_w, enc_h, fps, codec = msg[:9]
+        if (
+            not all(type(v) is int for v in (stream_id, src_w, src_h, enc_w, enc_h, fps))
+            or not (0 <= stream_id <= 0xFFFF)
+            or not (1 <= src_w <= 32_768 and 1 <= src_h <= 32_768)
+            or not (1 <= enc_w <= 32_768 and 1 <= enc_h <= 32_768)
+            or not (1 <= fps <= 120)
+            or not isinstance(display_id, str)
+            or not isinstance(codec, str)
+        ):
+            raise ValueError("Invalid screen_meta")
+        if self.video_decoder is None:
+            return
+        self.screen_display_id = display_id = display_id[:64]
+        self.screen_meta = dict(zip(META_FIELDS, (
+            stream_id, display_id, src_w, src_h, enc_w, enc_h, fps, codec[:32])))
+        self.video_decoder.set_stream(stream_id)
+        self.screen_state_changed.emit()
+
+    def _on_screen_state(self, msg):
+        if not settings().lan_controller or len(msg) < 3:
+            return
+        state, reason = msg[1], msg[2]
+        if not isinstance(state, str) or not isinstance(reason, str):
+            raise ValueError("Invalid screen_state")
+        state = state[:32]
+        reason = reason[:32]
+        # Ignore stale in-flight streaming/paused notifications after the viewer was closed.
+        if self.video_decoder is None and state in ("streaming", "paused"):
+            return
+        self.screen_stream_state = state
+        self.screen_stream_reason = reason
+        if state in ("stopped", "error"):
+            if self.control and self.control.window_active:
+                self.control.release_window(notify=False)
+            self._stop_video_decoder()
+            if reason == "receiver_stopped":
+                self.notice.emit("screen_stopped_by_peer")
+        self._screen_changed()
+
+    def _on_no_input(self, msg):
+        if not self.control:
+            return
+        self.pending_keys.clear()
+        self.control.release(False)
+        if self.control.window_active:
+            self.control.release_window(False)
+        self.control.negotiate(False, False, False)
+        self.changed.emit()
+
+    def _receive_input(self, msg):
+        kind = msg[0]
+        if (time.monotonic() - self.last_tick >= 3 or time.time() - self.wall_time >= 3
+                or (kind in ("enter", "win_enter") and not self.control.native.available())):
+            self._end("offline")
+            return
+        # 接收端未开启屏幕共享时拒绝接受窗口级输入注入（win_enter / win_*）
+        if not settings().lan_controller and (kind == "win_enter" or kind.startswith("win_")):
+            if kind != "win_leave" and self.screen_streamer is None:
                 return
-            # 接收端未开启屏幕共享时拒绝接受窗口级输入注入（win_enter / win_*）
-            if not settings().lan_controller and (kind == "win_enter" or kind.startswith("win_")):
-                if kind != "win_leave" and self.screen_streamer is None:
-                    return
-            if kind == "win_leave" and settings().lan_controller:
-                # 接收端本地用户主动夺权后设置短暂冷却，防止 16ms 鼠标抖动立刻抢回控制权
-                self._remote_leave_until = time.monotonic() + 1.5
-            if kind in ("leave", "win_leave"):
-                self.pending_keys.clear()
-            elif msg in (["key", 86, True], ["win_key", 86, True]) and self.control.paste_guard is not None:
-                self.bridge.poll()
-            self.control.receive(msg)
+        if kind == "win_leave" and settings().lan_controller:
+            # 接收端本地用户主动夺权后设置短暂冷却，防止 16ms 鼠标抖动立刻抢回控制权
+            self._remote_leave_until = time.monotonic() + 1.5
+        if kind in ("leave", "win_leave"):
+            self.pending_keys.clear()
+        elif msg in (["key", 86, True], ["win_key", 86, True]) and self.control.paste_guard is not None:
+            self.bridge.poll()
+        self.control.receive(msg)
+
+    # 未列出的消息一律按输入消息处理，由 _receive_input 和 Control.receive 校验。
+    _MESSAGE_HANDLERS = {
+        "hello": _on_hello,
+        "return_ready": _on_return_ready,
+        "ack": _on_ack,
+        "caps": _on_caps,
+        "screen_start": _on_screen_start,
+        "screen_stop": _on_screen_stop,
+        "screen_config": _on_screen_config,
+        "screen_keyframe": _on_screen_keyframe,
+        "screen_displays": _on_screen_displays,
+        "screen_meta": _on_screen_meta,
+        "screen_state": _on_screen_state,
+        "no_input": _on_no_input,
+    }
 
     def _start_screen_streamer(self, display_id, quality):
         s = settings()
@@ -1086,5 +1090,4 @@ class LanService(QObject):
         streamer.start()
         self._show_screen_banner()
         self.notice.emit("screen_viewing")
-        self.changed.emit()
-        self.screen_state_changed.emit()
+        self._screen_changed()

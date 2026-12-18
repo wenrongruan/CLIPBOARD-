@@ -547,3 +547,114 @@ def test_service_forwards_recovered_images_to_existing_ui_signal(repo, image_byt
         assert received == [[item]]
     finally:
         service.stop()
+
+
+def _queued(server_id):
+    return {
+        "space_id": None, "attempts": 0, "next_attempt_at": 0, "local_id": None,
+        "item": remote_image(server_id, content_hash=f"hash-{server_id}"),
+    }
+
+
+def _stored_shards(repo):
+    with repo.db.get_connection() as conn:
+        return {row[0]: row[1] for row in conn.execute(
+            "SELECT key, value FROM app_meta WHERE key LIKE 'cloud_sync_image_retries%'"
+        )}
+
+
+def test_large_image_backlog_survives_restart(repo, clock):
+    """游标已越过这些图片，重启时截断队列就再也补不回来。"""
+    worker, _api, errors = make_worker(
+        repo, [remote_image(i, content_hash=f"hash-{i}", has_image=False) for i in range(1, 1201)],
+    )
+    worker.do_pull(None, 0)
+    assert not errors and len(worker._image_retries) == 1200
+
+    restarted, _api, _errors = make_worker(repo, [])
+    restarted._ensure_image_retries_loaded()
+    assert set(restarted._image_retries) == {(None, i) for i in range(1, 1201)}
+    # MySQL 的 app_meta.value 是 TEXT，单个值不能超过 64KB。
+    assert max(len(v.encode("utf-8")) for v in _stored_shards(repo).values()) < 65_535
+
+
+def test_legacy_single_value_backlog_is_split_without_loss(repo, clock):
+    repo.set_meta(_SyncWorker._META_IMAGE_RETRIES_KEY, json.dumps([_queued(i) for i in range(1, 701)]))
+    worker, _api, _errors = make_worker(repo, [])
+    worker._ensure_image_retries_loaded()
+    assert len(worker._image_retries) == 700
+
+    stored = _stored_shards(repo)
+    assert len(stored) == 14
+    ids = [entry["item"]["id"] for value in stored.values() for entry in json.loads(value)]
+    assert sorted(ids) == list(range(1, 701))
+
+
+def test_interrupted_split_never_loses_entries(repo, clock, monkeypatch):
+    key = _SyncWorker._META_IMAGE_RETRIES_KEY
+    repo.set_meta(key, json.dumps([_queued(i) for i in range(1, 301)]))
+    write = repo.set_meta_strict
+    writes = []
+
+    def fail_on_third(meta_key, value):
+        writes.append(meta_key)
+        if len(writes) == 3:
+            raise RuntimeError("disk full")
+        write(meta_key, value)
+
+    monkeypatch.setattr(repo, "set_meta_strict", fail_on_third)
+    worker, _api, _errors = make_worker(repo, [])
+    with pytest.raises(RuntimeError):
+        worker._ensure_image_retries_loaded()
+    monkeypatch.setattr(repo, "set_meta_strict", write)
+
+    for _ in range(2):  # 第二轮确认重复已清理、状态稳定
+        restarted, _api, _errors = make_worker(repo, [])
+        restarted._ensure_image_retries_loaded()
+        assert set(restarted._image_retries) == {(None, i) for i in range(1, 301)}
+    ids = [e["item"]["id"] for v in _stored_shards(repo).values() for e in json.loads(v)]
+    assert sorted(ids) == list(range(1, 301))
+
+
+def test_partial_shard_read_failure_reloads_from_scratch(repo, clock, monkeypatch):
+    repo.set_meta(_SyncWorker._META_IMAGE_RETRIES_KEY, json.dumps([_queued(i) for i in range(1, 121)]))
+    make_worker(repo, [])[0]._ensure_image_retries_loaded()
+    worker, _api, _errors = make_worker(repo, [])
+    read = repo.get_meta_strict
+
+    def fail_second_shard(key, default=None):
+        if key.endswith(":1"):
+            raise RuntimeError("busy")
+        return read(key, default)
+
+    monkeypatch.setattr(repo, "get_meta_strict", fail_second_shard)
+    with pytest.raises(RuntimeError):
+        worker._ensure_image_retries_loaded()
+    monkeypatch.setattr(repo, "get_meta_strict", read)
+    worker._ensure_image_retries_loaded()
+    assert len(worker._image_retries) == 120
+
+
+def test_recovering_one_image_rewrites_only_its_shard(repo, clock, image_bytes, monkeypatch):
+    repo.set_meta(_SyncWorker._META_IMAGE_RETRIES_KEY, json.dumps([_queued(i) for i in range(1, 501)]))
+    worker, api, _errors = make_worker(repo, [])
+    worker._ensure_image_retries_loaded()
+    api.download_image.return_value = image_bytes
+    writes = []
+    write = repo.set_meta_strict
+    monkeypatch.setattr(
+        repo, "set_meta_strict", lambda key, value: writes.append(key) or write(key, value),
+    )
+    worker.do_retry_images()
+    assert len(worker._image_retries) == 499
+    assert len(writes) == 1
+
+
+def test_account_cleanup_removes_every_retry_shard(repo, clock):
+    from core.account_scope import clear_account_scoped_state
+
+    repo.set_meta(_SyncWorker._META_IMAGE_RETRIES_KEY, json.dumps([_queued(i) for i in range(1, 201)]))
+    make_worker(repo, [])[0]._ensure_image_retries_loaded()
+    assert len(_stored_shards(repo)) == 4
+    clear_account_scoped_state(repo.db)
+    assert not _stored_shards(repo)

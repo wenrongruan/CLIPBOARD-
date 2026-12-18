@@ -80,9 +80,9 @@ class Sidebar(QWidget):
         self._setup_ui()
         # 首帧直接落到目标宽度（不做动画），避免启动瞬间看到一次无意义的收缩
         self.set_collapsed(self._collapsed, animate=False, persist=False)
+        # refresh_spaces 末尾会刷新权益入口；那里要读钥匙串，不再重复调用。
         self.refresh_spaces()
         self.refresh_tags(None)
-        self._refresh_entitlement_ui()
 
     # ------------------------------------------------------------------
     # 折叠状态

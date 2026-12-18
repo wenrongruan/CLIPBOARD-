@@ -24,7 +24,7 @@ model: sonnet
 ### 核心路径冒烟
 本仓库关键流程：
 1. 剪贴板监听：复制文本 → `core/clipboard_monitor.py` 入库 → `core/repository.py` 查询
-2. FTS5 搜索：最近 726573e 改过（前缀通配），验证中英文、单字符、子串都能命中
+2. 搜索（LIKE 子串匹配）：验证中英文、单字符、子串都能命中
 3. 插件：`smart_text`、`ai_image_gen` 加载无异常
 4. 云同步：`core/sync_service.py` 登录态缺失时应降级而非崩溃
 5. 系统托盘 + 全局热键：需人工验证时明确说出"需要人工在 macOS 上验证"

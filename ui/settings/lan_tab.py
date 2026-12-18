@@ -229,7 +229,25 @@ class LanTab(QScrollArea):
         self.peer.setText(t("lan_peer") + "   " + (s.lan_peer_name or s.lan_address))
         self.forget.setVisible(paired)
         self.ip.setVisible(s.lan_controller and not service.online)
-        devices = list(service.devices.items())
+        self._refresh_devices()
+        if service.online:
+            self.ip.setEditText(s.lan_address)
+        self.action.setText(t("lan_connect" if paired else "lan_pair" if s.lan_controller else "lan_allow"))
+        self.action.setEnabled(s.lan_enabled and not service.paused and service.status not in
+                               ("starting", "connecting", "confirm", "confirming", "listening"))
+        if service.status == "save_error":
+            self.action.setText(t("lan_retry_save"))
+            self.action.setEnabled(True)
+        for widget in (self.accept, self.reject, self.challenge, self.code):
+            widget.setVisible(bool(service.code))
+        self.code.setText(service.code)
+        self._refresh_screen_controls(s)
+        for widget in (self.edge, self.edge_title, self.screens):
+            widget.setVisible(s.lan_controller)
+        self._refresh_warning(s)
+
+    def _refresh_devices(self):
+        devices = list(self.service.devices.items())
         if devices != getattr(self, "_devices", []):
             self._devices = devices
             current = self.ip.currentText()
@@ -244,17 +262,9 @@ class LanTab(QScrollArea):
             self.ip.setCurrentIndex(self.ip.findData(selected, Qt.UserRole + 1) if selected else -1)
             if not selected:
                 self.ip.setEditText(current)
-        if service.online:
-            self.ip.setEditText(s.lan_address)
-        self.action.setText(t("lan_connect" if paired else "lan_pair" if s.lan_controller else "lan_allow"))
-        self.action.setEnabled(s.lan_enabled and not service.paused and service.status not in
-                               ("starting", "connecting", "confirm", "confirming", "listening"))
-        if service.status == "save_error":
-            self.action.setText(t("lan_retry_save"))
-            self.action.setEnabled(True)
-        for widget in (self.accept, self.reject, self.challenge, self.code):
-            widget.setVisible(bool(service.code))
-        self.code.setText(service.code)
+
+    def _refresh_screen_controls(self, s):
+        service = self.service
         screen_box = self.checks["screen"]
         screen_box.setVisible(not s.lan_controller)
         if screen_box.isChecked() != s.lan_screen:
@@ -283,8 +293,9 @@ class LanTab(QScrollArea):
             self.screen_btn.setEnabled(service.screen_streaming)
             self.screen_hint.setText(t("lan_screen_hint") if not service.screen_streaming else "")
             self.screen_hint.setVisible(not service.screen_streaming)
-        for widget in (self.edge, self.edge_title, self.screens):
-            widget.setVisible(s.lan_controller)
+
+    def _refresh_warning(self, s):
+        service = self.service
         input_warn = (s.lan_mouse or s.lan_keyboard) and service.online and not (
             service.control and (service.control.keyboard or service.control.mouse))
         screen_warn = (not s.lan_controller) and s.lan_screen and service.screen_permission_error

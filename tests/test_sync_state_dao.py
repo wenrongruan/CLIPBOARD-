@@ -10,7 +10,7 @@ import pytest
 from core.database import DatabaseManager
 from core.db.clipboard_dao import ClipboardDAO
 from core.db.sync_state_dao import SyncStateDAO
-from core.models import TextClipboardItem
+from core.models import ImageClipboardItem, TextClipboardItem
 
 
 @pytest.fixture
@@ -58,6 +58,41 @@ def test_get_unsynced_items(daos):
     ids = {i.id for i in unsynced}
     assert iid2 in ids
     assert iid1 not in ids
+
+
+def test_get_unsynced_items_filters_before_limit_and_omits_image(daos):
+    """不可上传的条目不能占满 limit 窗口；原图留给上传线程补读。"""
+    dao, sync = daos
+    old = dao.add_item(_mk("old", h="f1", ts=5000))
+    team = _mk("team", h="f2", ts=4000)
+    team.space_id = "team-1"
+    dao.add_item(team)
+    image = ImageClipboardItem(
+        image_data=b"x" * 1000, content_hash="f3", preview="[图片]",
+        device_id="d", device_name="n", created_at=3000,
+    )
+    image_id = dao.add_item(image)
+
+    found = sync.get_unsynced_items(limit=1, min_id=old, personal_only=True)
+    assert [i.id for i in found] == [image_id]
+    assert found[0].image_data is None
+
+
+def test_get_unsynced_items_uses_ordered_index(daos, monkeypatch):
+    """定时在主线程执行，必须沿有序索引提前停止，不能全表扫描后排序。"""
+    _dao, sync = daos
+    seen = []
+    fetch_all = sync.db.fetch_all
+    monkeypatch.setattr(
+        sync.db, "fetch_all",
+        lambda conn, sql, params=(): seen.append((sql, params)) or fetch_all(conn, sql, params),
+    )
+    sync.get_unsynced_items(limit=40, min_id=5, personal_only=True)
+    sql, params = seen[0]
+    plan = sync.db.execute_read(
+        lambda conn: [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
+    )
+    assert len(plan) == 1 and "idx_cloud_created" in plan[0], plan
 
 
 def test_get_starred_unsynced(daos):

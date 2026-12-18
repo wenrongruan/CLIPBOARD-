@@ -253,37 +253,32 @@ class FileListWidget(QWidget):
         # 拖拽入窗级事件
         self.setAcceptDrops(True)
 
+    def _service_connections(self):
+        # 连接和断开共用一份清单，避免新增信号后漏断，旧账号的结果串进新页面。
+        sync, model = self.sync_service, self.model
+        return (
+            (sync.file_added, self._on_file_added_or_updated),
+            (sync.file_updated, self._on_file_added_or_updated),
+            (sync.file_deleted, model.remove_by_local_id),
+            (sync.upload_progress, model.set_progress),
+            (sync.download_progress, model.set_progress),
+            (sync.upload_finished, self._on_upload_finished),
+            (sync.download_finished, self._on_upload_finished),
+            (sync.delete_finished, self._on_delete_finished),
+            (sync.inventory_finished, self._on_inventory_finished),
+            (sync.sync_error, self._on_sync_error),
+            (self.entitlement.entitlement_changed, self._on_entitlement_changed),
+        )
+
     def _connect_signals(self):
-        self.sync_service.file_added.connect(self._on_file_added_or_updated)
-        self.sync_service.file_updated.connect(self._on_file_added_or_updated)
-        self.sync_service.file_deleted.connect(self.model.remove_by_local_id)
-        self.sync_service.upload_progress.connect(self.model.set_progress)
-        self.sync_service.download_progress.connect(self.model.set_progress)
-        self.sync_service.upload_finished.connect(self._on_upload_finished)
-        self.sync_service.download_finished.connect(self._on_upload_finished)
-        self.sync_service.delete_finished.connect(self._on_delete_finished)
-        self.sync_service.inventory_finished.connect(self._on_inventory_finished)
-        self.sync_service.sync_error.connect(self._on_sync_error)
-        self.entitlement.entitlement_changed.connect(self._on_entitlement_changed)
+        for signal, slot in self._service_connections():
+            signal.connect(slot)
         self._services_connected = True
 
     def _disconnect_signals(self):
         if not self._services_connected:
             return
-        connections = (
-            (self.sync_service.file_added, self._on_file_added_or_updated),
-            (self.sync_service.file_updated, self._on_file_added_or_updated),
-            (self.sync_service.file_deleted, self.model.remove_by_local_id),
-            (self.sync_service.upload_progress, self.model.set_progress),
-            (self.sync_service.download_progress, self.model.set_progress),
-            (self.sync_service.upload_finished, self._on_upload_finished),
-            (self.sync_service.download_finished, self._on_upload_finished),
-            (self.sync_service.delete_finished, self._on_delete_finished),
-            (self.sync_service.inventory_finished, self._on_inventory_finished),
-            (self.sync_service.sync_error, self._on_sync_error),
-            (self.entitlement.entitlement_changed, self._on_entitlement_changed),
-        )
-        for signal, slot in connections:
+        for signal, slot in self._service_connections():
             try:
                 signal.disconnect(slot)
             except (RuntimeError, TypeError):

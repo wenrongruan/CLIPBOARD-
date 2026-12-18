@@ -113,25 +113,23 @@ class SessionController extends ChangeNotifier {
   Future<void> logout() async {
     _sessionEpoch++;
     await auth.logout();
-    _email = null;
-    _deviceStatus = DeviceStatus.unknown;
-    _deviceMessage = null;
-    _set(SessionStatus.signedOut);
+    _resetToSignedOut();
   }
 
   /// 仅清除本地会话（如本机已被服务端移除撤销 refresh token 时使用，避免再阻塞等 /logout）。
   Future<void> clearLocalSession() async {
     _sessionEpoch++;
     await api.clearTokens();
-    _email = null;
-    _deviceStatus = DeviceStatus.unknown;
-    _deviceMessage = null;
-    _set(SessionStatus.signedOut);
+    _resetToSignedOut();
   }
 
   /// [ApiClient] 在 refresh 被服务端拒绝、本地登录态已清除时回调。
   void handleSessionExpired() {
     _sessionEpoch++;
+    _resetToSignedOut();
+  }
+
+  void _resetToSignedOut() {
     _email = null;
     _deviceStatus = DeviceStatus.unknown;
     _deviceMessage = null;
