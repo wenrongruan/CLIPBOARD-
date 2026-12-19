@@ -15,6 +15,22 @@ import '../support/harness.dart';
 
 void main() {
   group('AuthApi', () {
+    test('注销须用本人回执确认，凭据不放进 URL', () async {
+      final h = Harness(handler: (r) async => jsonResponse(200, {
+        'state': r.method == 'GET' ? 'available' : 'pending',
+        'receipt': 'test-receipt',
+      }));
+      final auth = AuthApi(h.client);
+      final status = await auth.accountDeletion();
+      expect(h.requests.single.method, 'GET');
+      final result = await auth.accountDeletion(receipt: status['receipt']);
+      expect(result['state'], 'pending');
+      expect(h.requests.last.url.path, '/api/v1/account-deletion');
+      expect(h.requests.last.url.query, isEmpty);
+      expect(h.requests.last.method, 'POST');
+      expect(jsonDecode(h.requests.last.body), {'confirmed': true, 'receipt': 'test-receipt'});
+    });
+
     test('login：请求体带 device_id；兼容 token 与 access_token 两种键', () async {
       for (final key in ['token', 'access_token']) {
         final h = Harness(
@@ -52,6 +68,7 @@ void main() {
     test('logout：服务端失败也要清除本地令牌', () async {
       final h = Harness(handler: (r) async => jsonResponse(500, {'error': 'boom'}));
       await AuthApi(h.client).logout();
+      expect(jsonDecode(h.requests.single.body), {'refresh_token': 'r-old'});
       expect(await h.store.read(), isNull);
     });
 

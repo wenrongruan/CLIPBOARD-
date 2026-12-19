@@ -2,6 +2,7 @@
 
 import logging
 
+from config import IS_APPSTORE_BUILD
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
@@ -165,12 +166,13 @@ class TeamTab(QWidget):
         team_enabled = plan_val in ("team", "super", "ultimate")
 
         if not team_enabled:
-            tip = QLabel("升级到 Team 档位（或 Super / Ultimate）以解锁团队功能。")
+            tip = QLabel("当前账号未启用团队功能。" if IS_APPSTORE_BUILD else "升级到 Team 档位（或 Super / Ultimate）以解锁团队功能。")
             tip.setWordWrap(True)
             tip.setStyleSheet(theme_style("color:$secondary;padding:16px;"))
             layout.addWidget(tip)
             upgrade_btn = QPushButton("查看套餐")
             upgrade_btn.clicked.connect(self._open_pricing_page)
+            upgrade_btn.setVisible(not IS_APPSTORE_BUILD)
             layout.addWidget(upgrade_btn)
             layout.addStretch()
             return False
@@ -350,4 +352,5 @@ class TeamTab(QWidget):
     def _open_pricing_page(self):
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
-        QDesktopServices.openUrl(QUrl(PRICING_URL))
+        if not IS_APPSTORE_BUILD:
+            QDesktopServices.openUrl(QUrl(PRICING_URL))

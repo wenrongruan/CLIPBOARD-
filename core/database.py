@@ -147,6 +147,13 @@ class DatabaseManager(AbstractDatabaseManager):
         # 尚未落地，本次仅在 SQLite 上生效。
         self._run_file_migrations()
         self._migrate_space_hash_uniqueness()
+        # 在 v5 重建主表后添加，旧安装和新安装使用同一迁移路径。
+        with self.get_connection() as conn:
+            columns = {col[1] for col in conn.execute("PRAGMA table_info(clipboard_items)")}
+            for name in ("cloud_detached", "cloud_star_pending"):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE clipboard_items ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+            conn.commit()
 
     _FTS_TRIGGERS = ("clipboard_ai", "clipboard_ad", "clipboard_au")
 

@@ -4,8 +4,10 @@ enum ItemType { text, image, unknown }
 
 ItemType _parseType(Object? raw) {
   switch (raw) {
+    case 'TEXT':
     case 'text':
       return ItemType.text;
+    case 'IMAGE':
     case 'image':
       return ItemType.image;
     default:

@@ -37,6 +37,18 @@ class AuthClient:
 
     # ========== 认证接口（禁止插件通过代理调用） ==========
 
+    def account_deletion(self, receipt: str | None = None) -> dict:
+        """仅由原生账号界面调用。服务端签发的凭据与当前账户绑定。"""
+        path = "/api/v1/account-deletion"
+        if receipt is None:
+            response = self._facade._request("GET", path)
+        else:
+            response = self._facade._request("POST", path, json={"confirmed": True, "receipt": receipt})
+        data = response.json()
+        if not isinstance(data, dict) or data.get("success") is not True:
+            raise CloudAPIError("注销服务未确认请求")
+        return data
+
     def register(self, email: str, password: str, display_name: str = None) -> dict:
         """注册新用户，返回用户信息和 tokens"""
         payload = {"email": email, "password": password, "device_id": settings().device_id}
@@ -65,12 +77,14 @@ class AuthClient:
 
     def logout(self):
         """退出登录，清除本地 tokens"""
-        try:
-            self._facade._request("POST", "/api/v1/auth/logout", auth_required=True)
-        except CloudAPIError as e:
-            logger.warning(f"服务端 logout 失败（仍清除本地 token）: {e}")
-
-        self._http.clear_local_session()
+        # JLike 不带 refresh_token 的登出会撤销该用户的所有设备。
+        with self._http._refresh_lock:
+            _, refresh = self._http.get_tokens()
+            if refresh:
+                self._facade._request(
+                    "POST", "/api/v1/auth/logout", json={"refresh_token": refresh},
+                )
+            self._http.clear_local_session()
         logger.info("已退出云端登录")
 
     # ========== 设备接口 ==========

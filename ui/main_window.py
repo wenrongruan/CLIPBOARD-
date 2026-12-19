@@ -363,6 +363,9 @@ class MainWindow(EdgeHiddenWindow):
         if self._onboarding_dialog is not None:
             return
         # settings 是函数,必须调用(见 __init__ 里的注释)
+        import sys
+        if sys.platform == "darwin" and getattr(settings(), "clipboard_consent", "enabled") != "enabled":
+            return
         if settings().onboarding_done:
             return
         try:

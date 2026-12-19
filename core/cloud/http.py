@@ -16,6 +16,7 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+from contextvars import ContextVar
 import os
 import platform
 import plistlib
@@ -158,6 +159,7 @@ class HttpClient:
         # 会话代次号：每次 set_tokens / clear_local_session 递增，用于阻止在途
         # refresh_token 响应在登出或切号后复活旧会话。
         self._auth_generation: int = 0
+        self.expected_session = ContextVar("cloud_session", default=None)
         # 状态锁：保护 token / _user_id / _auth_generation 的快速内存读写，避免登出被慢刷新阻塞。
         self._state_lock = threading.Lock()
         # 刷新串行化：服务端 refresh token 单次使用（用完即焚），多个后台线程
@@ -434,11 +436,11 @@ class HttpClient:
         if access and refresh:
             user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
             uid = data.get("user_id") or user_obj.get("id") or (email or "").strip().casefold()
-            with self._refresh_lock:
+            with self._refresh_lock, self._state_lock:
                 self._auth_generation += 1
                 self._user_id = str(uid) if uid else None
+                update_settings(cloud_user_email=email)
                 self._save_tokens(access, refresh)
-            update_settings(cloud_user_email=email)
         else:
             logger.warning(f"认证响应中缺少 token: access={bool(access)}, refresh={bool(refresh)}")
             raise CloudAPIError("登录成功但服务端未返回有效 token，请重试")
@@ -476,11 +478,22 @@ class HttpClient:
             self._ensure_auth()
 
         headers = dict(kwargs.pop("headers", {}) or {})
-        sent_token = self._access_token if auth_required else None
+        with self._state_lock:
+            sent_token = self._access_token if auth_required else None
+            generation = self._auth_generation
+            expected = self.expected_session.get()
+            if auth_required and (not sent_token or (expected is not None and expected != generation)):
+                raise CloudAPIError("原账号会话已结束", 401)
+
+        def check_session():
+            if auth_required and generation != self._auth_generation:
+                raise CloudAPIError("登录状态已变更，已取消旧请求", 401)
+
         if auth_required and sent_token:
             headers["Authorization"] = f"Bearer {sent_token}"
 
         def send():
+            check_session()
             try:
                 with self.connection() as client:
                     return client.request(method, path, headers=headers, **kwargs)
@@ -492,34 +505,30 @@ class HttpClient:
                 raise CloudAPIError(f"网络请求失败: {e}")
 
         response = send()
+        check_session()
         if (response.status_code == 401 and auth_required and self._refresh_token_str
                 and self._should_retry_on_401(method, path)):
             if self.refresh_token(expected_token=sent_token):
-                headers["Authorization"] = f"Bearer {self._access_token}"
+                with self._state_lock:
+                    check_session()
+                    headers["Authorization"] = f"Bearer {self._access_token}"
                 response = send()
+                check_session()
             elif self._refresh_token_str:
                 # 续期超时、限流或 5xx 时凭据仍在。透传原请求的 401 会让同步永久停轮询。
                 raise CloudAPIError("登录续期暂时失败，请稍后重试")
 
         # 处理错误响应
-        if response.status_code >= 400:
+        if response.status_code >= 300:
             error_data: dict = {}
-            body_preview = ""
             try:
-                error_data = response.json() or {}
+                data = response.json()
+                error_data = data if isinstance(data, dict) else {}
                 message = error_data.get("error", error_data.get("detail", f"服务器错误 ({response.status_code})"))
             except Exception:
-                body_preview = response.text[:500] if response.text else ""
                 message = f"服务器错误 ({response.status_code})"
-            # 5xx 或服务端带 debug/sqlstate 时常态打 warning，避免用户只看到"internal error"却无上下文
-            if response.status_code >= 500 or error_data.get("debug") or error_data.get("sqlstate"):
-                logger.warning(
-                    "云端 %s %s 失败: status=%s error=%r debug=%r sqlstate=%r body=%r",
-                    method, path, response.status_code, message,
-                    error_data.get("debug"), error_data.get("sqlstate"), body_preview,
-                )
-            elif body_preview:
-                logger.debug(f"错误响应体: {body_preview}")
+            if response.status_code >= 500:
+                logger.warning("云端请求失败 %s status=%s", method, response.status_code)
             raise CloudAPIError(message, response.status_code, error_data)
 
         return response

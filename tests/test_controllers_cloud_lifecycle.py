@@ -145,6 +145,7 @@ def test_same_login_after_restart_keeps_remote_images_and_pending_downloads(qapp
 def test_existing_file_page_rebinds_after_login(qapp):
     parent = QWidget()
     parent.cloud_api = MagicMock()
+    parent.cloud_api.user_id = "test@example.test"
     parent.cloud_api.is_authenticated = True
     parent.repository = MagicMock()
     parent.entitlement_service = MagicMock()

@@ -47,6 +47,21 @@ class HistoryController extends ChangeNotifier {
   String? get loadMoreError => _loadMoreError;
   bool get isSearching => _query.isNotEmpty;
 
+  /// 只有服务端明确确认同一条个人记录才清空发送草稿。
+  Future<String?> sendText(NewClipboardItem item) async {
+    if (_disposed || (item.textContent ?? '').trim().isEmpty) return '请输入文本';
+    try {
+      final rows = await api.batchCreate([item]);
+      if (rows.length != 1 || rows.single.id <= 0 || !rows.single.isText ||
+          rows.single.spaceId != null || rows.single.contentHash != item.contentHash) {
+        return '云端未确认保存，请检查容量后重试';
+      }
+      return null;
+    } on CloudApiError catch (e) {
+      return describeApiError(e);
+    }
+  }
+
   /// 下拉刷新 / 首次加载：从第一页重来。
   Future<void> refresh() async {
     final generation = ++_generation;
@@ -117,7 +132,7 @@ class HistoryController extends ChangeNotifier {
     _debounce = Timer(searchDebounce, refresh);
   }
 
-  /// 收藏/取消收藏。服务端是「切换」语义，所以失败时必须回滚本地状态，
+  /// 发送明确目标状态，兼容仅支持切换的旧服务端。失败时回滚本地状态，
   /// 否则界面和服务端会相反。返回 null 表示成功，否则为中文错误提示。
   Future<String?> toggleStar(CloudItem item) async {
     if (_starringIds.contains(item.id)) return null;
@@ -127,7 +142,7 @@ class HistoryController extends ChangeNotifier {
     final originalStar = _items[index].isStarred;
     _replaceAt(index, _copyWith(_items[index], isStarred: !originalStar));
     try {
-      await api.toggleStar(item.id);
+      await api.toggleStar(item.id, desired: !originalStar);
       return null;
     } on CloudApiError catch (e) {
       final now = _items.indexWhere((i) => i.id == item.id);

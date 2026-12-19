@@ -144,8 +144,8 @@ class ClipboardMonitor(QObject):
                 if self.clipboard is QApplication.clipboard()
                 else None
             )
-            # 记录当前剪贴板内容，避免启动时重复保存
-            self._last_text = self.clipboard.text()
+            # macOS 通过 changeCount 去重，开启和恢复时都不读取已有内容。
+            self._last_text = None if _IS_MACOS else self.clipboard.text()
             if _IS_MACOS:
                 # macOS 下 dataChanged 可靠，用信号为主 + 低频兜底轮询，避免 App Nap 被阻止
                 if not self._signal_connected:

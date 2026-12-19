@@ -292,7 +292,7 @@ class MemoryCloud:
                 self.rows[server_id - 1].update(
                     has_image=True, image_url=f"https://storage.googleapis.com/{server_id}.jpg",
                 )
-                payload = {}
+                payload = {"success": True, "id": server_id, "image_size": len(request.content)}
             elif request.url.host == "storage.googleapis.com":
                 assert "Authorization" not in request.headers
                 data = self.images[int(path[1:].split(".")[0])]

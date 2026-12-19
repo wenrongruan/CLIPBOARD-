@@ -365,6 +365,12 @@ class MySQLDatabaseManager(AbstractDatabaseManager):
                 conn.commit()
                 logger.info("MySQL Schema 已迁移到 v7（content_hash 按空间唯一）")
 
+            for name in ("cloud_detached", "cloud_star_pending"):
+                cursor.execute(f"SHOW COLUMNS FROM clipboard_items WHERE Field = '{name}'")
+                if cursor.fetchone() is None:
+                    cursor.execute(f"ALTER TABLE clipboard_items ADD COLUMN {name} TINYINT NOT NULL DEFAULT 0")
+                    conn.commit()
+
     def _create_connection(self) -> "pymysql.connections.Connection":
         """创建新的 MySQL 连接"""
         return pymysql.connect(

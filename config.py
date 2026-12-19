@@ -39,7 +39,8 @@ class SyncMode(str, Enum):
 # ============ 模块级常量 ============
 
 APP_NAME = "SharedClipboard"
-APP_VERSION = "3.3.12"
+APP_VERSION = "3.3.13"
+PRIVACY_URL = "https://www.jlike.com/clipboard/privacy.html"
 
 PRICING_URL = "https://www.jlike.com/pricing.html"
 
@@ -192,6 +193,7 @@ class AppSettings:
 
     # 首次启动 3 步引导是否已完成或跳过
     onboarding_done: bool = False
+    clipboard_consent: str = ""
 
     # 登录后"同步范围说明"是否已展示过（仅展示一次，避免重复打扰）
     cloud_scope_explainer_shown: bool = False
@@ -691,6 +693,8 @@ def _get_cloud_token(field: str) -> str:
         return token
     # keyring/加密存储没拿到，兜底读 auth.json；命中后顺手补写回 keyring，
     # 让下一次走常规路径即可拿到，不必每次都读文件
+    if IS_APPSTORE_BUILD:
+        return ""
     fallback = _read_auth_json_token(field)
     if fallback:
         try:

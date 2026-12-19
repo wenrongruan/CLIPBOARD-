@@ -369,6 +369,11 @@ step 7 "完成"
 echo ""
 echo "构建产物:"
 [ -d "$APP_BUNDLE" ] && echo "  App Bundle : ${APP_BUNDLE}"
+if [ "$TEAM_ID" = "YOUR_TEAM_ID" ]; then
+    warn "本次只生成测试 App，未生成新 PKG。请勿提交旧安装包。"
+    exit 0
+fi
+python3 scripts/verify_appstore_pkg.py "$PKG_OUTPUT" "$BUNDLE_ID" --dist "$APP_BUNDLE" || fail "安装包内容不匹配"
 [ -f "$PKG_OUTPUT" ] && echo "  安装包     : ${PKG_OUTPUT}"
 
 echo ""

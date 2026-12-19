@@ -109,8 +109,15 @@ class ClipboardApi {
     await _client.send('DELETE', '/api/v1/clipboard/$id', replayOn401: true);
   }
 
-  Future<void> toggleStar(int id) async {
-    await _client.send('PUT', '/api/v1/clipboard/$id/star');
+  Future<void> toggleStar(int id, {bool? desired}) async {
+    final result = await _client.requestJson(
+      'PUT', '/api/v1/clipboard/$id/star',
+      jsonBody: desired == null ? null : {'is_starred': desired},
+    );
+    if (desired != null && result.containsKey('is_starred') &&
+        result['is_starred'] != desired && result['is_starred'] != (desired ? 1 : 0)) {
+      throw const CloudApiError('收藏状态未确认，请刷新后重试');
+    }
   }
 
   /// 上传图片本体（条目需已通过 [batchCreate] 创建）。服务端上限 10MB，

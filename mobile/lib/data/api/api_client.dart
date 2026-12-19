@@ -115,6 +115,13 @@ class ApiClient {
     bool authRequired = true,
     bool replayOn401 = false,
   }) async {
+    final epoch = _tokenEpoch;
+    void checkSession() {
+      if (authRequired && epoch != _tokenEpoch) {
+        throw const CloudApiError('会话已变更，旧请求已取消', statusCode: 401);
+      }
+    }
+
     final upper = method.toUpperCase();
     final isLogout = path == '/api/v1/auth/logout';
     if (authRequired) {
@@ -131,6 +138,15 @@ class ApiClient {
       }
     }
 
+    checkSession();
+    // 空请求体会让旧版服务端撤销该账号所有设备，必须明确传入本机会话。
+    if (isLogout) {
+      final refresh = _tokens?.refreshToken;
+      if (refresh == null || refresh.isEmpty) {
+        throw const CloudApiError('当前设备已退出登录');
+      }
+      jsonBody = {'refresh_token': refresh};
+    }
     Future<http.Response> dispatch() => _dispatch(
           upper,
           path,
@@ -142,13 +158,25 @@ class ApiClient {
         );
 
     final sentToken = authRequired ? _tokens?.accessToken : null;
-    var response = await dispatch();
+    late http.Response response;
+    try {
+      response = await dispatch();
+    } on _RouteUnavailable {
+      // Wi-Fi 路由可能在系统授权后才建立。只重试一次读取，避免重复写入。
+      if (upper != 'GET' && upper != 'HEAD') rethrow;
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      checkSession();
+      response = await dispatch();
+    }
+    checkSession();
 
     final canReplay = upper == 'GET' || upper == 'HEAD' || replayOn401;
     if (response.statusCode == 401 && authRequired && canReplay && !isLogout) {
       final outcome = await _refreshTokensOutcome(failedAccessToken: sentToken);
+      checkSession();
       if (outcome.refreshed) {
         response = await dispatch();
+        checkSession();
       } else if (outcome.transientError != null) {
         // 刷新遭遇网络故障或 5xx：抛瞬时错误而非旧 401，防止冷启动误清合法 refresh_token。
         throw outcome.transientError!;
@@ -225,7 +253,18 @@ class ApiClient {
       return await http.Response.fromStream(streamed).timeout(requestTimeout);
     } on TimeoutException {
       throw const CloudApiError('请求超时，请检查网络连接');
-    } on SocketException {
+    } on SocketException catch (error) {
+      if ((Platform.isIOS || Platform.isMacOS) && error.osError?.errorCode == 65) {
+        final host = request.url.host;
+        final bytes = InternetAddress.tryParse(host)?.rawAddress;
+        final local = host.endsWith('.local') ||
+            (bytes != null && bytes.length == 4 &&
+             (bytes[0] == 10 || (bytes[0] == 192 && bytes[1] == 168) ||
+              (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)));
+        throw _RouteUnavailable(local
+            ? '请连接与服务器相同的 Wi-Fi，并在系统设置中允许本应用访问无线局域网和本地网络，再重试'
+            : '当前网络无法到达云端，请检查网络连接和本应用的无线数据权限，再重试');
+      }
       throw const CloudApiError('无法连接到云端服务器，请检查网络');
     } on http.ClientException catch (e) {
       throw CloudApiError('网络请求失败: ${e.message}');
@@ -437,4 +476,9 @@ class _RefreshOutcome {
 
   final bool refreshed;
   final CloudApiError? transientError;
+}
+
+
+class _RouteUnavailable extends CloudApiError {
+  const _RouteUnavailable(super.message);
 }

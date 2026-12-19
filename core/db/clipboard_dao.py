@@ -187,13 +187,13 @@ class ClipboardDAO:
 
         return self.db.execute_read(operation)
 
-    def get_item_by_id(self, item_id: int) -> Optional[ClipboardItem]:
+    def get_item_by_id(self, item_id: int, *, for_upload: bool = False) -> Optional[ClipboardItem]:
         """按主键取条目。注意: 这里不回填 tag_ids；facade / query 层负责。"""
         def operation(conn) -> Optional[ClipboardItem]:
             sql = f"""
                 SELECT {self._SELECT_FIELDS}
                 FROM clipboard_items
-                WHERE id = ?
+                WHERE id = ? {"AND cloud_detached = 0 AND cloud_id IS NULL" if for_upload else ""}
             """
             row = self._fetchone(conn, sql, (item_id,))
             if row:
@@ -214,7 +214,8 @@ class ClipboardDAO:
         def operation(conn) -> bool:
             sql = """
                 UPDATE clipboard_items
-                SET is_starred = CASE WHEN is_starred = 1 THEN 0 ELSE 1 END
+                SET is_starred = CASE WHEN is_starred = 1 THEN 0 ELSE 1 END,
+                    cloud_star_pending = CASE WHEN cloud_id > 0 AND COALESCE(space_id, '') = '' THEN 1 ELSE 0 END
                 WHERE id = ?
             """
             rowcount, _ = self._execute_write(conn, sql, (item_id,))

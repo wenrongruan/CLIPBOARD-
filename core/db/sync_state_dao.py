@@ -27,7 +27,7 @@ class SyncStateDAO:
     def set_cloud_id(self, item_id: int, cloud_id: int):
         """标记本地条目已同步到云端"""
         def operation(conn):
-            sql = "UPDATE clipboard_items SET cloud_id = ? WHERE id = ?"
+            sql = "UPDATE clipboard_items SET cloud_id = ?, cloud_detached = 0, cloud_star_pending = 0 WHERE id = ?"
             self.db.execute_write(conn, sql, (cloud_id, item_id))
 
         self.db.execute_with_retry(operation)
@@ -38,16 +38,78 @@ class SyncStateDAO:
             return
 
         def operation(conn):
-            sql = "UPDATE clipboard_items SET cloud_id = ? WHERE id = ?"
+            sql = "UPDATE clipboard_items SET cloud_id = ?, cloud_detached = 0, cloud_star_pending = 0 WHERE id = ?"
             data = [(cloud_id, item_id) for item_id, cloud_id in pairs]
             self.db.execute_many(conn, sql, data)
 
         self.db.execute_with_retry(operation)
 
+    def detach_cloud_copy(self, item_id, cloud_id):
+        """保留本地副本。条件更新防止迟到的删除确认解除新绑定。"""
+        self.db.execute_with_retry(lambda conn: self.db.execute_write(
+            conn, "UPDATE clipboard_items SET cloud_id=NULL, cloud_detached=1, cloud_star_pending=0 WHERE id=? AND cloud_id=?",
+            (item_id, cloud_id),
+        ))
+
+    def bound_page(self, space_id, after_id, limit=64):
+        """轮流核对已绑定行，不按新增游标遗漏其他设备后续的操作。"""
+        def read(conn):
+            rows = self.db.fetch_all(conn, """
+                SELECT id, cloud_id, is_starred, cloud_star_pending FROM clipboard_items
+                WHERE cloud_id > 0 AND cloud_id > ? AND COALESCE(space_id, '') = ?
+                ORDER BY cloud_id LIMIT ?
+            """, (after_id, space_id or "", limit))
+            return {int(r["cloud_id"]): (int(r["id"]), bool(r["is_starred"]), bool(r["cloud_star_pending"]))
+                    for r in rows}
+        return self.db.execute_read(read)
+
+    def confirm_star(self, item_id, cloud_id, desired):
+        self.db.execute_with_retry(lambda conn: self.db.execute_write(
+            conn, "UPDATE clipboard_items SET cloud_star_pending=0 WHERE id=? AND cloud_id=? AND is_starred=?",
+            (item_id, cloud_id, int(desired)),
+        ))
+
+    def reconcile(self, snapshot, states, pending=None):
+        # 完整回应才能解释删除。超时、旧服务端省略字段或部分结果均保留本地状态。
+        if not isinstance(states, list) or len(states) != len(snapshot):
+            return False
+        seen, detached, stars, retries = set(), [], [], []
+        for state in states:
+            if not isinstance(state, dict):
+                return False
+            cid = state.get("id")
+            if type(cid) is not int or cid not in snapshot or cid in seen:
+                return False
+            seen.add(cid)
+            local_id, original, dirty = snapshot[cid]
+            if state.get("deleted") is True:
+                detached.append((local_id, cid))
+            elif type(state.get("is_starred")) is bool:
+                if dirty:
+                    retries.append((local_id, cid, original, state["is_starred"]))
+                elif state["is_starred"] != original:
+                    stars.append((int(state["is_starred"]), local_id, cid, int(original)))
+            else:
+                return False
+        if pending is not None:
+            pending.extend(retries)
+        if not detached and not stars:
+            return False
+
+        def write(conn):
+            if detached:
+                self.db.execute_many(conn, "UPDATE clipboard_items SET cloud_id=NULL, cloud_detached=1, cloud_star_pending=0 "
+                                     "WHERE id=? AND cloud_id=?", detached)
+            if stars:
+                self.db.execute_many(conn, "UPDATE clipboard_items SET is_starred=? "
+                                     "WHERE id=? AND cloud_id=? AND is_starred=? AND cloud_star_pending=0", stars)
+        self.db.execute_with_retry(write)
+        return True
+
     def clear_cloud_id(self, item_id: int):
         """清除云端标记（云端副本已删除）"""
         def operation(conn):
-            sql = "UPDATE clipboard_items SET cloud_id = NULL WHERE id = ?"
+            sql = "UPDATE clipboard_items SET cloud_id = NULL, cloud_star_pending=0 WHERE id = ?"
             self.db.execute_write(conn, sql, (item_id,))
 
         self.db.execute_with_retry(operation)
@@ -66,7 +128,7 @@ class SyncStateDAO:
         fields = []
         params = []
         if cloud_id is not None:
-            fields.append("cloud_id = ?")
+            fields.extend(("cloud_id = ?", "cloud_detached = 0"))
             params.append(cloud_id)
         if is_starred is not None:
             fields.append("is_starred = ?")
@@ -134,23 +196,24 @@ class SyncStateDAO:
 
         return self.db.execute_read(operation)
 
-    def get_starred_unsynced(self, limit: int = 100) -> List[ClipboardItem]:
+    def get_starred_unsynced(self, limit: int = 100, *, min_id: int = 0, personal_only: bool = False) -> List[ClipboardItem]:
         """获取已收藏但未同步到云端的条目（含完整图片数据，用于推送）"""
         def operation(conn) -> List[ClipboardItem]:
             sql = f"""
                 SELECT {ClipboardDAO._SELECT_FIELDS}
                 FROM clipboard_items
-                WHERE is_starred = 1 AND cloud_id IS NULL
+                WHERE is_starred = 1 AND cloud_id IS NULL AND cloud_detached = 0 AND id > ?
+                  AND (? = 0 OR space_id IS NULL OR space_id = '')
                 ORDER BY created_at DESC
                 LIMIT ?
             """
-            rows = self.db.fetch_all(conn, sql, (limit,))
+            rows = self.db.fetch_all(conn, sql, (min_id, int(personal_only), limit))
             return [ClipboardItem.from_db_row(row) for row in rows]
 
         return self.db.execute_read(operation)
 
     def get_unsynced_items(
-        self, limit: int = 20, *, min_id: int = 0, personal_only: bool = False
+        self, limit: int = 20, *, min_id: int = 0, personal_only: bool = False, offset: int = 0
     ) -> List[ClipboardItem]:
         """获取未同步到云端的条目，按最新排序，用于批量推送。
 
@@ -165,11 +228,11 @@ class SyncStateDAO:
             sql = f"""
                 SELECT {ClipboardDAO._SELECT_FIELDS_NO_IMAGE}
                 FROM clipboard_items
-                WHERE cloud_id IS NULL AND +id > ?{personal}
+                WHERE cloud_id IS NULL AND cloud_detached = 0 AND +id > ?{personal}
                 ORDER BY created_at DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
             """
-            rows = self.db.fetch_all(conn, sql, (min_id, limit))
+            rows = self.db.fetch_all(conn, sql, (min_id, limit, offset))
             return [ClipboardItem.from_db_row(row) for row in rows]
         return self.db.execute_read(operation)
 

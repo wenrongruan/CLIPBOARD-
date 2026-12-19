@@ -160,6 +160,7 @@ def test_logged_in_bootstrap_defers_file_sync_worker(monkeypatch):
     from core.app_context import AppContext
 
     class FakeCloudClient:
+        user_id = "synthetic@example.test"
         is_authenticated = True
 
     monkeypatch.setattr(config, "get_cloud_access_token", lambda: "token")

@@ -25,6 +25,7 @@ class SessionController extends ChangeNotifier {
 
   SessionStatus _status = SessionStatus.starting;
   int _sessionEpoch = 0;
+  int get epoch => _sessionEpoch;
   String? _email;
   DeviceStatus _deviceStatus = DeviceStatus.unknown;
   String? _deviceMessage;

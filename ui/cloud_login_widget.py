@@ -106,7 +106,10 @@ class CloudLoginWidget(QWidget):
 
         root.addLayout(form_layout)
 
-        self.login_btn = QPushButton("登录")
+        notice = QLabel("登录后同步新文本、图片、设备、来源应用、标签和已开启采集的窗口标题。绑定前的本机历史不自动上传。")
+        notice.setWordWrap(True)
+        root.addWidget(notice)
+        self.login_btn = QPushButton("登录并同步新记录")
         self.login_btn.setObjectName("okButton")
         self.login_btn.setMinimumHeight(36)
         self.login_btn.clicked.connect(self._do_login)
@@ -137,14 +140,17 @@ class CloudLoginWidget(QWidget):
         # 未转义时输入 `x"><img src="file:///...` 之类内容即可注入标签。
         safe = html.escape(normalized, quote=True)
         style = html.escape(self._link_style, quote=True)
+        from config import IS_APPSTORE_BUILD, PRIVACY_URL
+        register = "" if IS_APPSTORE_BUILD else (
+            f'还没有账号？<a href="{safe}/account.html" style="{style}">去注册</a>　|　'
+        )
         self.register_label.setText(
-            f'还没有账号？<a href="{safe}/account.html" style="{style}">去注册</a>'
-            f'　|　<a href="{safe}/privacy.html" style="{style}">隐私协议</a>'
+            register + f'<a href="{PRIVACY_URL}" style="{style}">隐私政策</a>'
         )
 
     def _set_loading(self, loading: bool):
         self.login_btn.setEnabled(not loading)
-        self.login_btn.setText("请稍候..." if loading else "登录")
+        self.login_btn.setText("请稍候..." if loading else "登录并同步新记录")
 
     def _do_login(self):
         if self._login_in_flight:

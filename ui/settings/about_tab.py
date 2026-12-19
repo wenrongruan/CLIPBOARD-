@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (
     QFormLayout, QGroupBox, QLabel, QVBoxLayout, QWidget,
 )
 
-from config import APP_VERSION
+from config import APP_VERSION, IS_APPSTORE_BUILD, PRIVACY_URL
 from i18n import t
 from ui.styles import theme_style
 
@@ -65,5 +65,14 @@ class AboutTab(QWidget):
         download_label.setOpenExternalLinks(True)
         links_layout.addRow(t("download_page"), download_label)
 
+        if IS_APPSTORE_BUILD:
+            for link in (website_label, github_label, download_label):
+                links_layout.setRowVisible(link, False)
+        policy = QLabel(f'<a href="{PRIVACY_URL}" style="{link_style}">共享剪贴板隐私政策</a>')
+        policy.setOpenExternalLinks(True)
+        links_layout.addRow("隐私", policy)
+        support = QLabel('<a href="mailto:rwr@qq.com">rwr@qq.com</a>')
+        support.setOpenExternalLinks(True)
+        links_layout.addRow("支持与反馈", support)
         layout.addWidget(links_group)
         layout.addStretch()

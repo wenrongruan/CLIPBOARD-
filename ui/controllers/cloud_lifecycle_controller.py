@@ -22,6 +22,7 @@ class CloudLifecycleController(QObject):
         self._services_account = (settings().cloud_user_email or "").strip().casefold()
         self._services_api = getattr(parent, "cloud_api", None)
         self._retiring_services = []
+        self._cleanup_pending = False
         self._retiring_entitlements = []
         self._retiring_executors = []
         self._auth_callbacks = []
@@ -126,6 +127,8 @@ class CloudLifecycleController(QObject):
         if (self._retiring_services or self._retiring_entitlements or self._retiring_executors
                 or imports_pending or plugins_pending or login_pending):
             return
+        if self._cleanup_pending:
+            self._clear_retired_account()
         if self._auth_callbacks:
             callback = self._auth_callbacks.pop(0)
             from concurrent.futures import ThreadPoolExecutor
@@ -208,19 +211,15 @@ class CloudLifecycleController(QObject):
         # 与 _prepare_bootstrap 和文件仓库使用同一个持久化标识。登录响应
         # 有服务器 ID，但重启恢复会话时只有邮箱，混用会误删远端记录和补拉队列。
         account = settings().cloud_user_email or getattr(parent.cloud_api, "user_id", "")
-        if not account:
-            return
-        try:
-            from core.account_scope import bind_account_scope
-            bind_account_scope(
-                db,
-                account,
-                space_service=getattr(parent, "space_service", None),
-                file_repository=getattr(parent, "file_repository", None),
-                entitlement_service=getattr(parent, "entitlement_service", None),
-            )
-        except Exception as e:
-            logger.warning(f"绑定账号作用域失败: {e}")
+        if not isinstance(account, str) or not account.strip():
+            raise RuntimeError("请重新登录以确认同步账号")
+        from core.account_scope import bind_account_scope
+        bind_account_scope(
+            db, account,
+            space_service=getattr(parent, "space_service", None),
+            file_repository=getattr(parent, "file_repository", None),
+            entitlement_service=getattr(parent, "entitlement_service", None),
+        )
 
     def bootstrap_files_stack_after_login(self, activate: bool = False):
         """未登录启动后首次登录成功:补建 entitlement + 文件仓 + 文件同步,
@@ -438,6 +437,24 @@ class CloudLifecycleController(QObject):
                 entitlement.set_cloud_api(None)
                 self._retiring_entitlements.append(entitlement)
 
+        # 等最后一次云写入和游标保存完成，再清理，防止旧任务重新写入旧账号状态。
+        self._cleanup_pending = True
+        if not self._retiring_services:
+            self._clear_retired_account()
+
+        parent.entitlement_service = None
+        parent.file_repository = None
+        if ctx is not None:
+            ctx.cloud_api = None
+            ctx.entitlement_service = None
+            ctx.file_repository = None
+        self._refresh_sidebar_services()
+        if self._retiring_services or self._retiring_entitlements:
+            self._retire_timer.start()
+
+    def _clear_retired_account(self):
+        self._cleanup_pending = False
+        parent = self._parent
         # 清理旧账号的本地云端/团队/分享/游标与文件缓存
         repo = getattr(parent, "repository", None)
         db = getattr(repo, "db", None)
@@ -453,13 +470,3 @@ class CloudLifecycleController(QObject):
                 )
             except Exception as e:
                 logger.warning(f"登出清理账号作用域数据失败: {e}", exc_info=True)
-
-        parent.entitlement_service = None
-        parent.file_repository = None
-        if ctx is not None:
-            ctx.cloud_api = None
-            ctx.entitlement_service = None
-            ctx.file_repository = None
-        self._refresh_sidebar_services()
-        if self._retiring_services or self._retiring_entitlements:
-            self._retire_timer.start()

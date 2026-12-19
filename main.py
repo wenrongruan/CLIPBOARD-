@@ -22,6 +22,7 @@ IS_MACOS = platform.system() == "Darwin"
 from config import (
     settings,
     flush_settings,
+    update_settings,
     get_cloud_access_token,
     get_effective_hotkey,
     get_effective_screenshot_hotkey,
@@ -296,6 +297,10 @@ class ClipboardApp:
         show_action = QAction(t("show_window"), menu)
         show_action.triggered.connect(self._show_window)
         menu.addAction(show_action)
+        if IS_MACOS:
+            active = settings().clipboard_consent == "enabled"
+            self.record_action = menu.addAction("正在记录剪贴板 · 暂停" if active else "记录已暂停 · 开启…")
+            self.record_action.triggered.connect(self._toggle_recording)
 
         menu.addSeparator()
 
@@ -386,9 +391,7 @@ class ClipboardApp:
         self._cloud_sync_error = ctx._cloud_sync_error
 
         # 云端同步开启后，剪贴板新增条目要进上传队列；云端启动失败时给用户托盘提示
-        if ctx.cloud_sync_service is not None:
-            self.clipboard_monitor.item_added.connect(self._on_new_item_for_cloud)
-        elif ctx._cloud_sync_error and get_cloud_access_token():
+        if ctx._cloud_sync_error and get_cloud_access_token():
             self._record_health_issue(
                 "cloud_sync",
                 "warning",
@@ -419,19 +422,28 @@ class ClipboardApp:
         self.clipboard_monitor.monitor_stopped.connect(
             lambda msg: self._on_runtime_health_warning("clipboard_monitor", msg)
         )
-        self.clipboard_monitor.start()
+        if not IS_MACOS or settings().clipboard_consent == "enabled":
+            self.clipboard_monitor.start()
+        elif not settings().clipboard_consent:
+            QTimer.singleShot(0, self._toggle_recording)
         ctx.lan.start()
         self.sync_service.start()
         QTimer.singleShot(1500, self._load_plugins_deferred)
         if self.cloud_sync_service:
+            self.clipboard_monitor.item_added.connect(self.cloud_sync_service.enqueue_upload)
+            self.main_window._cloud_sync_item_added_connected = True
             # 云端拉取的新条目也通知 UI 刷新
             self.cloud_sync_service.new_items_available.connect(
-                self.main_window._on_new_items
+                self.main_window.list_controller.on_new_items
             )
             # 云端写入本地后，推进 SyncService 游标避免重复通知
             self.cloud_sync_service.new_items_available.connect(
-                self._advance_sync_after_cloud
+                self.main_window.cloud_controller.advance_sync_after_cloud
             )
+            self.cloud_sync_service.upload_completed.connect(
+                self.main_window.cloud_controller._refresh_cloud_state_after_upload
+            )
+            self.main_window._cloud_sync_ui_connected = True
             # Why: 主窗口刚 show 时，UI 渲染、插件加载、剪贴板监听写库会抢主线程
             # 和 SQLite 锁；首次 pull/push 及其主线程 DB 扫描会让快速操作卡顿。
             # 延后 20 秒再启动云端同步，给 UI 留出稳定窗口。
@@ -663,17 +675,27 @@ class ClipboardApp:
         except Exception:
             logger.debug("凭据存储降级状态登记失败", exc_info=True)
 
-    def _on_new_item_for_cloud(self, item):
-        """剪贴板新条目回调 — 加入云端上传队列"""
-        if self.cloud_sync_service:
-            self.cloud_sync_service.enqueue_upload(item)
-
-    def _advance_sync_after_cloud(self, items):
-        """云端拉取写入本地后，推进 SyncService 游标"""
-        if items:
-            max_id = max((item.id for item in items if item.id), default=0)
-            if max_id:
-                self.sync_service.advance_sync_id(max_id)
+    def _toggle_recording(self):
+        if getattr(self, "_quitting", False):
+            return
+        enable = settings().clipboard_consent != "enabled"
+        if enable:
+            enable = QMessageBox.question(
+                self.main_window, "允许记录此后复制的内容吗？",
+                "开启后会在后台保存新复制的文本、图片和来源应用，可能包含密码等敏感信息。"
+                "登录云端后会同步新记录、标签及设备信息。启用窗口标题采集或局域网同步时也会按设置处理。"
+                "可在菜单栏暂停，在设置中排除敏感应用或退出云端。暂停不会删除历史或停止已有记录同步。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) == QMessageBox.Yes
+        if enable:
+            self.clipboard_monitor.start()
+        else:
+            self.clipboard_monitor.stop()
+        update_settings(clipboard_consent="enabled" if enable else "paused")
+        flush_settings()
+        self.record_action.setText("正在记录剪贴板 · 暂停" if enable else "记录已暂停 · 开启…")
+        if enable and not settings().onboarding_done:
+            QTimer.singleShot(600, self.main_window._maybe_show_onboarding)
 
     def _show_window(self):
         """显示主窗口"""

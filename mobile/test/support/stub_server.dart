@@ -30,6 +30,7 @@ class StubServer {
   List<Map<String, dynamic>> items;
   final List<http.Request> requests = [];
 
+  bool acknowledgeUpload = true;
   int loginStatus = 200;
   int registerStatus = 200;
   int deviceStatus = 200;
@@ -96,6 +97,11 @@ class StubServer {
             {'device_id': 'd-mac', 'device_name': 'MacBook', 'platform': 'macOS', 'last_seen_at': '2026-11-10 09:00:00'},
           ],
         });
+      case 'POST /api/v1/clipboard/batch':
+        final row = Map<String, dynamic>.from(jsonDecode(r.body)['items'].single);
+        row['id'] = items.length + 1;
+        if (acknowledgeUpload) items.insert(0, row);
+        return jsonResponse(200, {'success': true, 'items': [if (acknowledgeUpload) row]});
       case 'GET /api/v1/clipboard/items':
         if (itemsStatus != 200) return jsonResponse(itemsStatus, {'success': false, 'error': 'boom'});
         return _items(r);

@@ -46,6 +46,13 @@ class AuthApi {
     return data;
   }
 
+  Future<Map<String, dynamic>> accountDeletion({String? receipt}) =>
+      _client.requestJson(
+        receipt == null ? 'GET' : 'POST',
+        '/api/v1/account-deletion',
+        jsonBody: receipt == null ? null : {'confirmed': true, 'receipt': receipt},
+      );
+
   /// 退出登录。服务端失败时仍清除本地令牌（与桌面端一致）。
   Future<void> logout() async {
     try {

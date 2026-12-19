@@ -1,9 +1,12 @@
 """ItemActionController — 单项操作:点击/复制/收藏/删除/保存/分享/打标签。"""
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import logging
 from typing import List
 
+from config import IS_APPSTORE_BUILD
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
@@ -159,6 +162,7 @@ class ItemActionController(QObject):
         item_id = item.id
         api = self.cloud_api
         signal = self.cloud_delete_done
+        generation = getattr(api, "session_generation", None)
 
         def _safe_emit(sig, *args):
             try:
@@ -171,7 +175,10 @@ class ItemActionController(QObject):
 
         def _do_delete():
             try:
-                if api.delete_item(cloud_id):
+                with api.pin_session(generation) if generation is not None else nullcontext():
+                    removed = api.delete_item(cloud_id)
+                if removed:
+                    self.repository.detach_cloud_copy(item_id, cloud_id)
                     _safe_emit(signal, True, item_id, "")
                 else:
                     _safe_emit(signal, False, item_id, "云端删除请求失败，请检查网络后重试")
@@ -186,7 +193,6 @@ class ItemActionController(QObject):
 
     def handle_cloud_delete_done(self, success: bool, item_id: int, error: str):
         if success:
-            self.repository.clear_cloud_id(item_id)
             self._parent.list_controller.load_items()
         else:
             # Why 必须告知用户：失败时本地 cloud_id 未清，用户会误以为已删；
@@ -212,9 +218,16 @@ class ItemActionController(QObject):
             api = self.cloud_api
             executor = getattr(self._parent, "_cloud_executor", None)
             if executor is not None:
+                generation = getattr(api, "session_generation", None)
+                item_id = item.id
+
                 def _do_toggle_star():
                     try:
-                        if not api.toggle_star(cloud_id):
+                        with api.pin_session(generation) if generation is not None else nullcontext():
+                            saved = api.toggle_star(cloud_id, desired=new_starred)
+                        if saved:
+                            self.repository.confirm_cloud_star(item_id, cloud_id, new_starred)
+                        else:
                             logger.warning(f"云端同步收藏状态返回失败 (cloud_id={cloud_id})")
                     except Exception as exc:
                         logger.warning(f"云端同步收藏状态失败 (cloud_id={cloud_id}): {exc}")
@@ -348,6 +361,9 @@ class ItemActionController(QObject):
                 can_share = bool(self.entitlement_service.current().can_share_link)
             except Exception:
                 can_share = True
+            if not can_share and IS_APPSTORE_BUILD:
+                QMessageBox.information(self._parent, "分享链接", "当前账号未启用分享链接。")
+                return
             if not can_share:
                 box = QMessageBox(self._parent)
                 box.setIcon(QMessageBox.Information)

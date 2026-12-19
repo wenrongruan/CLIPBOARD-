@@ -4,8 +4,10 @@ import 'package:flutter/services.dart';
 import '../../data/models/cloud_item.dart';
 import '../../domain/content_detect.dart';
 import '../../domain/time_format.dart';
+import '../auth/account_privacy.dart';
 import '../auth/session_controller.dart';
 import 'history_controller.dart';
+import 'send_text_dialog.dart';
 
 typedef ClipboardWriter = Future<void> Function(String text);
 typedef HapticCallback = Future<void> Function();
@@ -103,6 +105,18 @@ class _HistoryScreenState extends State<HistoryScreen> {
     await _copy(item.textContent ?? item.preview);
   }
 
+  Future<void> _sendText() async {
+    final sent = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => SendTextDialog(session: widget.session, history: _history),
+    );
+    if (sent == true && mounted) {
+      _toast('已保存到个人云端');
+      await _refresh();
+    }
+  }
+
   Future<bool> _confirmDelete() async {
     final ok = await showDialog<bool>(
       context: context,
@@ -167,14 +181,25 @@ class _HistoryScreenState extends State<HistoryScreen> {
       appBar: AppBar(
         title: const Text('共享剪贴板'),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.cloud_upload_outlined),
+            tooltip: '发送文本到云端',
+            onPressed: _sendText,
+          ),
           PopupMenuButton<String>(
             tooltip: '更多',
             onSelected: (value) async {
               if (value == 'devices') widget.onOpenDevices();
+              if (value == 'privacy') await openPrivacy(context);
+              if (value == 'deleteAccount' && context.mounted) {
+                await requestDeletion(context, widget.session);
+              }
               if (value == 'logout') await widget.session.logout();
             },
             itemBuilder: (context) => [
               const PopupMenuItem(value: 'devices', child: Text('设备管理')),
+              const PopupMenuItem(value: 'privacy', child: Text('隐私政策')),
+              const PopupMenuItem(value: 'deleteAccount', child: Text('注销账号')),
               PopupMenuItem(value: 'logout', child: Text('退出登录${_emailSuffix()}')),
             ],
           ),

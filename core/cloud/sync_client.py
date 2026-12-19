@@ -40,7 +40,10 @@ class SyncClient:
         图片数据不在此接口上传（单独走 upload_image）。
         """
         response = self._facade._request("POST", "/api/v1/clipboard/batch", json={"items": items})
-        return response.json().get("items", [])
+        data = response.json()
+        if not isinstance(data, dict) or data.get("success") is False or not isinstance(data.get("items"), list):
+            raise CloudAPIError("云端批量上传回执无效")
+        return data["items"]
 
     # 别名：与任务书统一的命名，兼容调用方；内部仍走 upload_items。
     @requires_plugin_permission("network")
@@ -52,7 +55,7 @@ class SyncClient:
         return response.json()
 
     @requires_plugin_permission("network")
-    def sync(self, since_id: int, device_id: str, space_id: Optional[str] = None) -> dict:
+    def sync(self, since_id: int, device_id: str, space_id: Optional[str] = None, *, known_ids=()) -> dict:
         """
         拉取新记录。
         space_id=None 表示个人空间（URL 不附加 space_id 参数）；
@@ -63,10 +66,15 @@ class SyncClient:
             "since_id": since_id, "device_id": device_id, "limit": 100,
             "include_image_urls": 1,
         }
+        if known_ids:
+            params["known_ids"] = ",".join(map(str, known_ids))
         if space_id:
             params["space_id"] = space_id
         response = self._facade._request("GET", "/api/v1/clipboard/sync", params=params)
-        return response.json()
+        data = response.json()
+        if not isinstance(data, dict) or data.get("success") is False or not isinstance(data.get("items"), list):
+            raise CloudAPIError("云端同步响应无效")
+        return data
 
     def delete_item(self, item_id: int) -> bool:
         """删除云端条目（禁止插件通过代理调用）"""
@@ -79,12 +87,16 @@ class SyncClient:
             return False
 
     @requires_plugin_permission("network")
-    def toggle_star(self, item_id: int) -> bool:
+    def toggle_star(self, item_id: int, *, desired=None) -> bool:
         """切换云端条目收藏状态"""
         iid = quote_path_segment(item_id, "item_id")
         try:
-            self._facade._request("PUT", f"/api/v1/clipboard/{iid}/star")
-            return True
+            kwargs = {} if desired is None else {"json": {"is_starred": bool(desired)}}
+            response = self._facade._request("PUT", f"/api/v1/clipboard/{iid}/star", **kwargs)
+            if desired is None:
+                return True
+            data = response.json()
+            return data.get("id") == item_id and data.get("is_starred") == int(desired)
         except CloudAPIError as e:
             logger.warning(f"切换收藏状态失败 (id={item_id}): {e}")
             return False
@@ -95,17 +107,16 @@ class SyncClient:
     def upload_image(self, item_id: int, image_data: bytes) -> bool:
         """上传图片数据到云端"""
         iid = quote_path_segment(item_id, "item_id")
-        try:
-            self._facade._request(
-                "POST",
-                f"/api/v1/clipboard/{iid}/image",
-                content=image_data,
-                headers={"Content-Type": "application/octet-stream"},
-            )
-            return True
-        except CloudAPIError as e:
-            logger.error(f"图片上传失败: {e}")
-            return False
+        response = self._facade._request(
+            "POST",
+            f"/api/v1/clipboard/{iid}/image",
+            content=image_data,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        data = response.json()
+        return (isinstance(data, dict) and data.get("success") is True
+                and type(data.get("id")) is int and data["id"] == item_id
+                and data.get("image_size", len(image_data)) == len(image_data))
 
     @requires_plugin_permission("network")
     def get_image_url(self, item_id: int) -> str:

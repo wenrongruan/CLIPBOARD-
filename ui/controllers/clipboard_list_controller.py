@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
+from config import IS_APPSTORE_BUILD
 from PySide6.QtCore import QEvent, QObject, Qt, QSize, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QListWidgetItem, QMessageBox
@@ -489,7 +490,8 @@ class ClipboardListController(QObject):
         self._parent._show_settings(initial_tab="team")
 
     def on_sidebar_upgrade(self):
-        QDesktopServices.openUrl(QUrl(PRICING_URL))
+        if not IS_APPSTORE_BUILD:
+            QDesktopServices.openUrl(QUrl(PRICING_URL))
 
     # ========== Tab 切换 ==========
 

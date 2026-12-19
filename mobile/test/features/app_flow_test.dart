@@ -228,6 +228,24 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    testWidgets('手动发送必须确认，缺失回执保留草稿，重试成功后刷新', (tester) async {
+      await pumpHistory(tester, []);
+      await tester.tap(find.byTooltip('发送文本到云端'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)), '云端样本');
+      expect(server.requests.where((r) => r.url.path.endsWith('/batch')), isEmpty);
+      server.acknowledgeUpload = false;
+      await tester.tap(find.text('确认发送'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('云端未确认'), findsOneWidget);
+      expect(find.text('云端样本'), findsOneWidget);
+      server.acknowledgeUpload = true;
+      await tester.tap(find.text('确认发送'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(history.items.single.textContent, '云端样本');
+    });
+
     testWidgets('点击条目：复制完整文本、触感反馈、提示「已复制」', (tester) async {
       await pumpHistory(tester, [textItem(1, '第一行\n第二行 完整内容')]);
       await tester.tap(find.textContaining('第一行'));

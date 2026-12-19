@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
+import 'account_privacy.dart';
+
 import 'session_controller.dart';
 
 final _emailPattern = RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$');
@@ -153,6 +155,11 @@ class _LoginScreenState extends State<LoginScreen> {
                                   _error = null;
                                 }),
                         child: Text(_isRegister ? '已有账号？去登录' : '没有账号？注册'),
+                      ),
+                      const Text('登录后可读取云端历史。手动发送的内容会上传至 JLike。'),
+                      TextButton(
+                        onPressed: () => openPrivacy(context),
+                        child: const Text('隐私政策'),
                       ),
                     ],
                   ),

@@ -2,11 +2,11 @@
 # macOS 上架前最终冒烟脚本
 #
 # 自动覆盖 RELEASE_CHECKLIST.md 第 4 / 5 / 7 节里能自动的部分（包内静态校验、
-# 干净 sandbox container 启动、降级路径），UI 类手动项以可勾选清单形式打印。
+# 临时 HOME 下的首次配置及建库），UI 类手动项以可勾选清单形式打印。
 #
 # 用法:
 #   ./release_smoke_macos.sh                       # 默认验证 dist/共享剪贴板.app
-#   ./release_smoke_macos.sh path/to/MyApp.app     # 验证指定 .app
+#   ./release_smoke_macos.sh path/to/MyApp.app path/to/MyApp.pkg
 #
 # 退出码:
 #   0  全部自动校验通过
@@ -18,8 +18,7 @@ set -u  # 未定义变量即报错；不用 set -e，我们要把所有检查都
 
 APP_BUNDLE="${1:-dist/共享剪贴板.app}"
 BUNDLE_ID="com.wenrongruan.sharedclipboard"
-CONTAINER_PATH="$HOME/Library/Containers/${BUNDLE_ID}"
-APP_SUPPORT_PATH="$HOME/Library/Application Support/SharedClipboard"
+PKG_PATH="${2:-SharedClipboard_appstore.pkg}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PYTHON_BIN=$(command -v python3.11 || command -v python3 || true)
 EXPECTED_VERSION=""
@@ -107,29 +106,34 @@ PROFILE_PATH="$APP_BUNDLE/Contents/embedded.provisionprofile"
     && pass "embedded.provisionprofile 已嵌入" \
     || fail "embedded.provisionprofile 缺失 — Transporter 会拒收"
 
-section "B. 代码签名 & 公证准备"
+section "B. 商店签名、安装包和本机分发评估"
 
-if codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE" 2>&1 | grep -q "valid on disk"; then
+signed=0
+if codesign --verify --deep --strict "$APP_BUNDLE"; then
     pass "codesign --verify --deep --strict 通过"
+    if versions=$("$PYTHON_BIN" "$SCRIPT_DIR/scripts/verify_appstore_pkg.py" "$PKG_PATH" "$BUNDLE_ID" --dist "$APP_BUNDLE") &&
+       [ "$versions" = "$ver_short $ver_build" ]; then
+        signed=1
+        pass "安装包、App、分发证书、权限、描述文件及构建号一致"
+    else
+        fail "安装包与应用的商店签名或内容校验失败"
+    fi
 else
-    codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE" 2>&1 | sed 's/^/      /'
     fail "codesign 校验失败"
 fi
 
-if spctl -a -vv -t install "$APP_BUNDLE" 2>&1 | grep -qE "accepted"; then
-    pass "spctl -a -t install 接受（开发者签名链有效）"
-else
-    spctl_out=$(spctl -a -vv -t install "$APP_BUNDLE" 2>&1 || true)
-    echo "$spctl_out" | sed 's/^/      /'
-    # spctl 对未公证 MAS 包会显示 rejected，这是预期；只要不是签名错就 warn
-    # MAS 包用 Apple Distribution 签名，spctl 一律 rejected，且不会带 "not notarized"
-    # 文案。只要 origin 行是 Apple Distribution / 3rd Party Mac Developer，就当 warn 处理。
-    if echo "$spctl_out" | grep -qE "rejected.*not notarized|no usable signature"; then
-        warn "spctl 拒绝但仅因未公证（MAS 包正常，Transporter 会处理）"
-    elif echo "$spctl_out" | grep -qE "origin=(Apple Distribution|3rd Party Mac Developer)"; then
-        warn "spctl 拒绝是因 Apple Distribution 签名（MAS 包预期行为，Transporter 会处理）"
+# 此项只评估站外直接安装。保留原始结果，不把 MAS 拒绝误报为已获放行。
+if [ "$signed" = 1 ]; then
+    spctl_out=$(spctl --assess -vv --type install "$PKG_PATH" 2>&1)
+    assessment=$?
+    printf '%s\n' "$spctl_out" | sed 's/^/      /'
+    if [ "$assessment" = 0 ]; then
+        info "Gatekeeper 允许本机直接安装"
+    elif [ "$assessment" = 3 ] && grep -Eq ': rejected$' <<<"$spctl_out" &&
+         grep -Eq '^origin=3rd Party Mac Developer Installer:' <<<"$spctl_out"; then
+        info "Gatekeeper 拒绝站外安装。此包仅作商店签名核对，未验证商店安装"
     else
-        fail "spctl 报签名问题"
+        fail "Gatekeeper 返回了未识别的拒绝原因或评估异常，退出码 $assessment"
     fi
 fi
 
@@ -243,29 +247,22 @@ else
 fi
 
 # ════════════════════════════════════════════════════════════════════════════
-# E. 干净 container 启动检查（自动）
-# ════════════════════════════════════════════════════════════════════════════
-section "E. 新装机模拟（清空 sandbox container）"
-
-if [ -d "$CONTAINER_PATH" ]; then
-    info "现有 container: $CONTAINER_PATH"
-    echo -n "      是否清理以模拟新装机？[y/N] "
-    read -r ans
-    if [ "$ans" = "y" ] || [ "$ans" = "Y" ]; then
-        rm -rf "$CONTAINER_PATH"
-        pass "已清理 container"
-    else
-        warn "保留旧 container — 无法验证新装机默认行为"
-    fi
+# E. 使用已验证构建中的配置、路径及建库模块，禁止清空用户容器。
+section "E. 暂存目录中的首次初始化与旧目录隔离"
+probe_python="$SCRIPT_DIR/.venv_appstore/bin/python"
+if [ ! -x "$probe_python" ]; then
+    probe_python="$PYTHON_BIN"
+fi
+if [ "$signed" != 1 ]; then
+    fail "包未通过签名和内容比对，禁止加载归档模块"
+elif "$probe_python" -I "$SCRIPT_DIR/scripts/verify_mac_storage.py" "$APP_BUNDLE"; then
+    pass "包内代码首次建库为空，默认本地模式、未授权记录，重载设置一致"
+    pass "配置、插件及文件缓存均使用临时容器，未导入或改写模拟旧数据"
+    info "未操作用户真实目录。仍需在全新系统账户完成商店安装与界面验收"
 else
-    pass "无遗留 container（干净环境）"
+    fail "临时首次建库或旧数据隔离校验失败"
 fi
 
-if [ -d "$APP_SUPPORT_PATH" ]; then
-    warn "非沙盒 Application Support 仍存在: $APP_SUPPORT_PATH (沙盒包不会用，仅提示)"
-fi
-
-# ════════════════════════════════════════════════════════════════════════════
 # F. 手动 UI 冒烟清单（按 RELEASE_CHECKLIST 第 4/5 节）
 # ════════════════════════════════════════════════════════════════════════════
 section "F. 手动 UI 冒烟清单"
@@ -314,7 +311,7 @@ EOF
 # ════════════════════════════════════════════════════════════════════════════
 echo ""
 section "结果汇总"
-echo "  自动校验: ${GREEN}${PASS_COUNT} pass${NC}, ${YELLOW}${WARN_COUNT} warn${NC}, ${RED}${FAIL_COUNT} fail${NC}"
+echo -e "  自动校验: ${GREEN}${PASS_COUNT} pass${NC}, ${YELLOW}${WARN_COUNT} warn${NC}, ${RED}${FAIL_COUNT} fail${NC}"
 
 if [ $FAIL_COUNT -gt 0 ]; then
     echo -e "\n${RED}❌ 自动校验未通过，不可上架。${NC}"

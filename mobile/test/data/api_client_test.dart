@@ -13,7 +13,74 @@ import 'package:mobile/data/auth/token_store.dart';
 import '../support/harness.dart';
 
 void main() {
+  group('Apple 网络路由恢复', () {
+    const noRoute = SocketException('No route to host', osError: OSError('unreachable', 65));
+
+    test('Wi-Fi 恢复后只读请求重试一次', () async {
+      var calls = 0;
+      final h = Harness(handler: (_) async {
+        if (++calls == 1) throw noRoute;
+        return jsonResponse(200, {'ok': true});
+      });
+      final result = await h.client.requestJson('GET', '/api/v1/auth/me');
+      expect(result['ok'], isTrue);
+      expect(calls, 2);
+    });
+
+    test('路由持续不可用时停止重试，保留令牌并提示检查无线数据权限', () async {
+      final h = Harness(handler: (_) async => throw noRoute);
+      await expectLater(
+        h.client.send('GET', '/api/v1/clipboard/sync'),
+        throwsA(isA<CloudApiError>().having((e) => e.message, 'message', contains('无线数据权限'))),
+      );
+      expect(h.requests, hasLength(2));
+      expect(await h.client.isAuthenticated, isTrue);
+    });
+
+    test('注销和标记为可重放的批量写入都不因错误 65 重试', () async {
+      final h = Harness(handler: (_) async => throw noRoute);
+      for (final path in ['/api/v1/account-deletion', '/api/v1/clipboard/batch']) {
+        await expectLater(
+          h.client.send('POST', path, replayOn401: true),
+          throwsA(isA<CloudApiError>()),
+        );
+      }
+      expect(h.requests, hasLength(2));
+    });
+
+    test('切换账号取消等待中的请求', () async {
+      final called = Completer<void>();
+      final h = Harness(handler: (_) async {
+        if (!called.isCompleted) called.complete();
+        throw noRoute;
+      });
+      final pending = h.client.send('GET', '/api/v1/clipboard/sync');
+      await called.future;
+      await h.client.setTokens(const TokenPair(accessToken: 'new', refreshToken: 'new-r'));
+      await expectLater(
+        pending,
+        throwsA(isA<CloudApiError>().having((e) => e.statusCode, 'code', 401)),
+      );
+      expect(h.requests, hasLength(1));
+    });
+  }, skip: !Platform.isIOS && !Platform.isMacOS);
+
   group('基础请求', () {
+    test('切号后的旧请求即使返回 401 也不能重放到新账号', () async {
+      final called = Completer<void>();
+      final reply = Completer<http.Response>();
+      final h = Harness(handler: (r) {
+        called.complete();
+        return reply.future;
+      });
+      final pending = h.client.send('POST', '/api/v1/clipboard/batch', replayOn401: true);
+      await called.future;
+      await h.client.setTokens(const TokenPair(accessToken: 'new', refreshToken: 'second'));
+      reply.complete(jsonResponse(401, {'error': 'expired'}));
+      await expectLater(pending, throwsA(isA<CloudApiError>()));
+      expect(h.requests, hasLength(1));
+    });
+
     test('GET 带 Bearer，并拼好 baseUrl（去掉末尾斜杠）与查询参数', () async {
       final h = Harness(handler: (r) async => jsonResponse(200, {'success': true, 'ok': 1}));
       final data = await h.client.requestJson('GET', '/api/v1/x', query: {'a': 1, 'b': null, 'c': 'z'});

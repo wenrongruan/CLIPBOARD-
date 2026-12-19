@@ -29,6 +29,7 @@ CloudAPIError / CreditCheckResult / CreditCheckStatus / requires_plugin_permissi
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 import threading
 from typing import Optional
 
@@ -118,6 +119,19 @@ class CloudAPIClient:
     @property
     def base_url(self) -> str:
         return self._http.base_url
+
+    @contextmanager
+    def pin_session(self, generation):
+        """工作线程生成请求到读取令牌之间也可能发生切号。"""
+        token = self._http.expected_session.set(generation)
+        try:
+            yield
+        finally:
+            self._http.expected_session.reset(token)
+
+    @property
+    def session_generation(self) -> int:
+        return self._http._auth_generation
 
     @property
     def is_authenticated(self) -> bool:
@@ -219,14 +233,14 @@ class CloudAPIClient:
     def batch_create(self, items: list, device_id: Optional[str] = None) -> dict:
         return self.sync_client.batch_create(items, device_id=device_id)
 
-    def sync(self, since_id: int, device_id: str, space_id: Optional[str] = None) -> dict:
-        return self.sync_client.sync(since_id, device_id, space_id=space_id)
+    def sync(self, since_id: int, device_id: str, space_id: Optional[str] = None, *, known_ids=()) -> dict:
+        return self.sync_client.sync(since_id, device_id, space_id=space_id, known_ids=known_ids)
 
     def delete_item(self, item_id: int) -> bool:
         return self.sync_client.delete_item(item_id)
 
-    def toggle_star(self, item_id: int) -> bool:
-        return self.sync_client.toggle_star(item_id)
+    def toggle_star(self, item_id: int, *, desired=None) -> bool:
+        return self.sync_client.toggle_star(item_id, desired=desired)
 
     def upload_image(self, item_id: int, image_data: bytes) -> bool:
         return self.sync_client.upload_image(item_id, image_data)

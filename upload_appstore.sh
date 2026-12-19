@@ -28,26 +28,16 @@ pass() { echo -e "${GREEN}$*${NC}"; }
 [ "$(uname)" = "Darwin" ] || fail "此脚本只能在 macOS 上运行"
 [ -f "$PKG_PATH" ] || fail "找不到安装包: $PKG_PATH"
 
-BUNDLE_VERSION="${BUNDLE_VERSION:-}"
-SHORT_VERSION="${SHORT_VERSION:-}"
-if [ -z "$BUNDLE_VERSION" ] || [ -z "$SHORT_VERSION" ]; then
-    # 当未传外部自定义 pkg（或匹配默认产物）且本地 dist 存在时从中读取，否则从 pkg 内部提取
-    if [ "$PKG_PATH" = "$SCRIPT_DIR/SharedClipboard_appstore.pkg" ] && [ -f "$APP_BUNDLE/Contents/Info.plist" ]; then
-        INFO_PLIST="$APP_BUNDLE/Contents/Info.plist"
-        BUNDLE_VERSION="${BUNDLE_VERSION:-$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$INFO_PLIST" 2>/dev/null || true)}"
-        SHORT_VERSION="${SHORT_VERSION:-$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INFO_PLIST" 2>/dev/null || true)}"
-    else
-        TMP_EXPAND=$(mktemp -d)
-        trap 'rm -rf "$TMP_EXPAND"' EXIT
-        if pkgutil --expand-full "$PKG_PATH" "$TMP_EXPAND/pkg" >/dev/null 2>&1; then
-            INNER_PLIST=$(find "$TMP_EXPAND/pkg" -name "Info.plist" -path "*.app/Contents/Info.plist" | head -n 1 || true)
-            if [ -n "$INNER_PLIST" ] && [ -f "$INNER_PLIST" ]; then
-                BUNDLE_VERSION="${BUNDLE_VERSION:-$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$INNER_PLIST" 2>/dev/null || true)}"
-                SHORT_VERSION="${SHORT_VERSION:-$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INNER_PLIST" 2>/dev/null || true)}"
-            fi
-        fi
-    fi
+verify=(python3 "$SCRIPT_DIR/scripts/verify_appstore_pkg.py" "$PKG_PATH" "$BUNDLE_ID")
+if [ "$PKG_PATH" -ef "$SCRIPT_DIR/SharedClipboard_appstore.pkg" ]; then
+    verify+=(--dist "$APP_BUNDLE")
 fi
+versions=$("${verify[@]}") || fail "安装包离线核验失败，已停止"
+read -r actual_short actual_build <<< "$versions"
+[ "${SHORT_VERSION:-$actual_short}" = "$actual_short" ] || fail "指定版本号与安装包不一致"
+[ "${BUNDLE_VERSION:-$actual_build}" = "$actual_build" ] || fail "指定构建号与安装包不一致"
+SHORT_VERSION="$actual_short"
+BUNDLE_VERSION="$actual_build"
 
 echo "安装包: $PKG_PATH"
 [ -n "$APPLE_ID" ] && echo "App Apple ID: $APPLE_ID"

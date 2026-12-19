@@ -1,8 +1,10 @@
 """订阅状态组件 — 嵌入设置对话框的「云端同步」选项卡"""
 
 import logging
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 
+from config import IS_APPSTORE_BUILD
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
@@ -29,6 +31,8 @@ logger = logging.getLogger(__name__)
 class SubscriptionWidget(QWidget):
     """订阅状态组件，显示当前套餐、用量和管理按钮"""
 
+    _logout_result = QtSignal(object)
+    _deletion_result = QtSignal(object)
     logout_completed = QtSignal()  # 退出登录完成信号
     _subscription_loaded = QtSignal(object)  # 后台线程加载完成信号
 
@@ -38,6 +42,8 @@ class SubscriptionWidget(QWidget):
         self._before_auth_change = before_auth_change
         self._auth_changing = False
         self._executor: ThreadPoolExecutor | None = None
+        self._logout_result.connect(self._on_logout_result)
+        self._deletion_result.connect(self._on_deletion_result)
         self._subscription_loaded.connect(self._on_subscription_loaded)
         self._setup_ui()
         self._load_subscription()
@@ -168,6 +174,11 @@ class SubscriptionWidget(QWidget):
         self.manage_btn = QPushButton("管理账户")
         self.manage_btn.clicked.connect(self._open_account)
         btn_layout.addWidget(self.manage_btn)
+        self.manage_btn.setVisible(not IS_APPSTORE_BUILD)
+        self.upgrade_btn.setVisible(not IS_APPSTORE_BUILD)
+        self.delete_btn = QPushButton("注销账号")
+        self.delete_btn.clicked.connect(self._request_deletion)
+        btn_layout.addWidget(self.delete_btn)
 
         self.logout_btn = QPushButton("退出登录")
         self.logout_btn.setStyleSheet(theme_style("""
@@ -373,11 +384,66 @@ class SubscriptionWidget(QWidget):
 
     def _open_pricing(self):
         """打开套餐页面"""
-        QDesktopServices.openUrl(QUrl(PRICING_URL))
+        if not IS_APPSTORE_BUILD:
+            QDesktopServices.openUrl(QUrl(PRICING_URL))
 
     def _open_account(self):
         """打开账户管理页面"""
-        QDesktopServices.openUrl(QUrl("https://www.jlike.com/account.html"))
+        if not IS_APPSTORE_BUILD:
+            QDesktopServices.openUrl(QUrl("https://www.jlike.com/account.html"))
+
+    def _request_deletion(self):
+        self._deletion_session = self.cloud_api.session_generation
+        self._auth_changing = True
+        self.setEnabled(False)
+        self._query_deletion(None)
+
+    def _query_deletion(self, receipt):
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1)
+        job = self._executor.submit(self.cloud_api.auth.account_deletion, receipt)
+        job.add_done_callback(self._deletion_result.emit)
+
+    def _on_deletion_result(self, job):
+        try:
+            data = job.result()
+            if self.cloud_api.session_generation != self._deletion_session:
+                raise ValueError()
+            if data.get("state") == "available":
+                days, receipt = data.get("maxDays"), data.get("receipt")
+                if type(days) is not int or not 1 <= days <= 30 or not isinstance(receipt, str) or not receipt:
+                    raise ValueError()
+                reply = QMessageBox.warning(
+                    self, "注销 JLike 账号",
+                    f"将永久删除整个 JLike 账号及关联云端数据，影响所有共用该账号的应用。"
+                    f"请先备份。申请将在 {days} 天内处理。此设备将退出登录，本机历史保留。\n\n确认申请注销吗？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if reply == QMessageBox.Yes and self.cloud_api.session_generation == self._deletion_session:
+                    self._query_deletion(receipt)
+                    return
+            elif data.get("state") == "pending" and type(data.get("dueAt")) is int and data["dueAt"] > 0:
+                date = datetime.fromtimestamp(data["dueAt"]).date()
+                QMessageBox.information(self, "注销申请已受理", f"尚未删除。预计处理期限为 {date}。可再次登录查看进度。")
+                if self._before_auth_change is None:
+                    self._finish_deletion()
+                else:
+                    self._before_auth_change(self._finish_deletion)
+                return
+            else:
+                raise ValueError()
+        except Exception:
+            QMessageBox.warning(self, "注销账号", "未能确认申请状态，请稍后重新查询。仍无法办理请联系 rwr@qq.com。")
+        self._auth_changing = False
+        self.setEnabled(True)
+
+    def _finish_deletion(self):
+        self._auth_changing = False
+        self.setEnabled(True)
+        if self.cloud_api.session_generation == self._deletion_session:
+            self.cloud_api.clear_local_session()
+            self._reset_to_logged_out()
+            self.logout_completed.emit()
 
     def _do_logout(self):
         """退出登录"""
@@ -399,10 +465,14 @@ class SubscriptionWidget(QWidget):
             self._finish_logout()
 
     def _finish_logout(self):
-        self.setEnabled(True)
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1)
+        self._executor.submit(self.cloud_api.logout).add_done_callback(self._logout_result.emit)
 
+    def _on_logout_result(self, job):
+        self.setEnabled(True)
         try:
-            self.cloud_api.logout()
+            job.result()
         except Exception as e:
             # 服务端登出失败时不能静默清本地，否则用户以为已撤销但 token 仍有效
             logger.warning(f"退出登录异常: {e}")
@@ -445,4 +515,4 @@ class SubscriptionWidget(QWidget):
         self._auth_changing = False
         self.logout_completed.emit()
 
-        QMessageBox.information(self, "提示", "已退出云端账户，重启应用后生效。")
+        QMessageBox.information(self, "提示", "已退出此设备的云端账户。")

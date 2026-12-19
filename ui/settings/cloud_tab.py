@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QSpinBox, QVBoxLayout, QWidget,
 )
 
-from config import get_cloud_access_token, settings, update_settings
+from config import PRIVACY_URL, get_cloud_access_token, settings, update_settings
 from i18n import t  # noqa: F401  (保留，与其他 Tab 一致；部分子部件可能也会用)
 from ui.styles import theme_style
 
@@ -77,15 +77,16 @@ class CloudTab(QWidget):
         cloud_layout.setContentsMargins(20, 20, 20, 20)
 
         desc = QLabel(
-            "云端同步是可选增强：未登录时所有核心功能（历史、搜索、收藏、热键）依然可用。\n"
-            "登录后，你的剪贴板记录会备份到云端（收藏 + 最新记录），方便多设备间访问。\n"
-            "「文件云同步」与「剪贴板同步」是两件事：\n"
-            "  · 剪贴板同步：传文本和图片，免费档位即可使用。\n"
-            "  · 文件云同步：付费增强，按容量上传原始文件字节，可单独开关。"
+            "可只在本机使用。登录即同意同步绑定后新增的文本和图片（JPEG 最长边 2048 像素），"
+            "包括设备信息、时间、来源应用、标签、收藏状态和已启用采集的窗口标题。团队空间成员可见该空间内容。\n"
+            "不自动导入绑定前的历史或收藏。退出登录停止云同步。文件功能会上传原始文件，打开“我的文件”也会启动文件同步。"
         )
         desc.setStyleSheet(theme_style("color: $secondary; font-size: 12px;"))
         desc.setWordWrap(True)
         cloud_layout.addWidget(desc)
+        policy = QLabel(f'<a href="{PRIVACY_URL}">共享剪贴板隐私政策</a>')
+        policy.setOpenExternalLinks(True)
+        cloud_layout.addWidget(policy)
 
         # 文件云同步开关组（付费功能；这里只是 UX 开关，会员闸由 EntitlementService 控）
         files_group = QGroupBox("文件云同步（付费功能）")
@@ -194,7 +195,7 @@ class CloudTab(QWidget):
         self._cloud_api = self._cloud_login_widget.cloud_api
         # Why: 旧实现只更新一条"重启后生效"的文字，用户永远看不到套餐/用量。
         # 登录成功后直接切换到已登录视图，用量/套餐/登出按钮立即可见；
-        # 云端同步服务本身仍需重启应用才会挂载。
+        # 关闭设置时主窗口会挂载当前云端服务。
         if self._plugin_manager and self._cloud_api:
             self._plugin_manager.set_cloud_client(self._cloud_api)
         self.cloud_api_changed.emit(self._cloud_api)
@@ -207,8 +208,8 @@ class CloudTab(QWidget):
                     self,
                     "云端同步范围说明",
                     "登录已完成。请知悉：\n\n"
-                    "· 默认同步：收藏条目 + 最新剪贴板记录（文本与图片缩略数据）。\n"
-                    "· 不同步：本机历史中未收藏的旧条目、未启用文件同步时的原始文件。\n"
+                    "· 默认同步：绑定后新增的文本和图片（JPEG 最长边 2048 像素），包括收藏。\n"
+                    "· 不同步：绑定前的历史和收藏、未使用文件功能时的原始文件。\n"
                     "· 设备：每个登录设备独立同步队列，可在「云端同步」页查看用量。\n"
                     "· 隐私：可在「过滤与存储 → 排除来源应用」中加入密码"
                     "管理器、银行客户端等敏感来源关键字以排除。\n\n"

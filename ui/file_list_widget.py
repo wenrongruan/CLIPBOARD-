@@ -16,6 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from config import IS_APPSTORE_BUILD
 from PySide6.QtCore import Qt, QTimer, QUrl, QThread, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
@@ -204,6 +205,7 @@ class FileListWidget(QWidget):
         gb_layout.addWidget(self.gate_banner_text, 1)
         go = QPushButton("去升级")
         go.clicked.connect(self._open_pricing)
+        go.setVisible(not IS_APPSTORE_BUILD)
         gb_layout.addWidget(go)
         self.gate_banner.setVisible(False)
         root.addWidget(self.gate_banner)
@@ -473,10 +475,10 @@ class FileListWidget(QWidget):
                     if threshold >= 95:
                         msg = (
                             f"文件云同步空间已用 {pct}%，接近上限。"
-                            "升级套餐可获得更大容量；或在表格中删除不再需要的文件。"
+                            "可删除不再需要的文件。"
                         )
                     else:
-                        msg = f"文件云同步已用 {pct}%。如需更大容量，可考虑升级套餐。"
+                        msg = f"文件云同步已用 {pct}%。"
                     self._show_sync_status(msg)
                 self._last_quota_threshold = threshold
                 self._last_usage_pct = pct
@@ -502,23 +504,24 @@ class FileListWidget(QWidget):
         self.add_btn.setEnabled(enabled)
         self.table.setEnabled(True)  # 仍允许查看本地记录
         self.gate_banner.setVisible(not enabled)
-        self.upgrade_btn.setVisible(not enabled and not verifying and not verify_failed)
+        self.upgrade_btn.setVisible(not IS_APPSTORE_BUILD and not enabled and not verifying and not verify_failed)
         if not enabled:
             self.gate_banner_text.setText(
                 "正在验证云端套餐..." if verifying else
                 "无法验证云端套餐，请检查网络后重新打开“我的文件”重试。"
-                if verify_failed else reason or "文件云同步需要付费订阅"
+                if verify_failed else "当前账号未启用文件云同步。" if IS_APPSTORE_BUILD else reason or "文件云同步需要付费订阅"
             )
 
     def _open_pricing(self):
-        QDesktopServices.openUrl(QUrl(PRICING_URL))
+        if not IS_APPSTORE_BUILD:
+            QDesktopServices.openUrl(QUrl(PRICING_URL))
 
     # ---------- add / drag ----------
 
     def _on_add_clicked(self):
         ok, reason = self.entitlement.can_use_files()
         if not ok:
-            QMessageBox.information(self, "需要升级", reason)
+            QMessageBox.information(self, "文件云同步", "当前账号未启用文件云同步。" if IS_APPSTORE_BUILD else reason)
             return
         paths, _ = QFileDialog.getOpenFileNames(self, "选择要同步的文件", "", "所有文件 (*)")
         for p in paths:
@@ -532,7 +535,7 @@ class FileListWidget(QWidget):
         urls = event.mimeData().urls()
         ok, reason = self.entitlement.can_use_files()
         if not ok:
-            QMessageBox.information(self, "需要升级", reason)
+            QMessageBox.information(self, "文件云同步", "当前账号未启用文件云同步。" if IS_APPSTORE_BUILD else reason)
             return
         for u in urls:
             p = u.toLocalFile()

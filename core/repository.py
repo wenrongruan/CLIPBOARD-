@@ -58,6 +58,9 @@ class ClipboardRepository:
     ) -> dict:
         return self._dao.get_existing_hashes(hashes, space_id, space_scoped)
 
+    def get_for_upload(self, item_id):
+        return self._dao.get_item_by_id(item_id, for_upload=True)
+
     def get_item_by_id(self, item_id: int) -> Optional[ClipboardItem]:
         # 保持旧行为：单条读取后回填 tag_ids。
         item = self._dao.get_item_by_id(item_id)
@@ -226,20 +229,32 @@ class ClipboardRepository:
     ) -> set[str]:
         return self._sync.get_image_hashes_with_data(hashes, space_id)
 
+    def detach_cloud_copy(self, item_id, cloud_id):
+        self._sync.detach_cloud_copy(item_id, cloud_id)
+
+    def cloud_bound_page(self, space_id, after_id):
+        return self._sync.bound_page(space_id, after_id)
+
+    def reconcile_cloud_state(self, snapshot, states, pending=None):
+        return self._sync.reconcile(snapshot, states, pending)
+
+    def confirm_cloud_star(self, item_id, cloud_id, desired):
+        self._sync.confirm_star(item_id, cloud_id, desired)
+
     def clear_cloud_id(self, item_id: int):
         return self._sync.clear_cloud_id(item_id)
 
     def get_by_cloud_id(self, cloud_id: int) -> Optional[ClipboardItem]:
         return self._sync.get_by_cloud_id(cloud_id)
 
-    def get_starred_unsynced(self, limit: int = 100) -> List[ClipboardItem]:
-        return self._sync.get_starred_unsynced(limit)
+    def get_starred_unsynced(self, limit: int = 100, *, min_id: int = 0, personal_only: bool = False) -> List[ClipboardItem]:
+        return self._sync.get_starred_unsynced(limit, min_id=min_id, personal_only=personal_only)
 
     def get_unsynced_items(
-        self, limit: int = 20, *, min_id: int = 0, personal_only: bool = False
+        self, limit: int = 20, *, min_id: int = 0, personal_only: bool = False, offset: int = 0
     ) -> List[ClipboardItem]:
         return self._sync.get_unsynced_items(
-            limit, min_id=min_id, personal_only=personal_only
+            limit, min_id=min_id, personal_only=personal_only, offset=offset
         )
 
     def get_unstarred_with_cloud_id(self, limit: int = 200) -> List[ClipboardItem]:

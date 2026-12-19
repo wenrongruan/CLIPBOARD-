@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 
+from config import IS_APPSTORE_BUILD
 from PySide6.QtCore import QSize, Qt, QUrl, QThread, Signal as QSignal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
@@ -234,7 +235,7 @@ def build_file_page_placeholder() -> QWidget:
     title.setAlignment(Qt.AlignCenter)
     pl.addWidget(title)
 
-    tip = QLabel("登录云端账户并升级到付费套餐后,在此管理常用文件。")
+    tip = QLabel("登录已启用文件功能的账号后可管理文件。" if IS_APPSTORE_BUILD else "登录云端账户并升级到付费套餐后,在此管理常用文件。")
     tip.setWordWrap(True)
     tip.setAlignment(Qt.AlignCenter)
     tip.setObjectName("emptyDescription")
@@ -260,10 +261,11 @@ def build_file_page_placeholder() -> QWidget:
     upgrade_btn.setMinimumHeight(34)
     upgrade_btn.setCursor(Qt.PointingHandCursor)
     upgrade_btn.clicked.connect(
-        lambda: QDesktopServices.openUrl(QUrl(PRICING_URL))
+        lambda: None if IS_APPSTORE_BUILD else QDesktopServices.openUrl(QUrl(PRICING_URL))
     )
     btn_row = QHBoxLayout()
     btn_row.addStretch()
+    upgrade_btn.setVisible(not IS_APPSTORE_BUILD)
     btn_row.addWidget(upgrade_btn)
     btn_row.addStretch()
     pl.addLayout(btn_row)

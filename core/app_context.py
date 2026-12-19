@@ -83,14 +83,20 @@ class AppContext:
                 from core.cloud_api import get_cloud_client
                 from core.cloud_sync_service import CloudSyncService
 
+                from config import settings
+                from core.account_scope import bind_account_scope
+
                 ctx.cloud_api = get_cloud_client()
+                account = settings().cloud_user_email or ctx.cloud_api.user_id
+                if not isinstance(account, str) or not account.strip():
+                    raise RuntimeError("云账号信息不完整，请重新登录")
+                bind_account_scope(ctx.db, account)
                 ctx.cloud_sync_service = CloudSyncService(ctx.repository, ctx.cloud_api)
 
                 # 付费闸 + 文件云同步
                 try:
                     from core.file_repository import CloudFileRepository
 
-                    from config import settings
                     ctx.file_repository = CloudFileRepository(
                         ctx.db,
                         account_identifier=settings().cloud_user_email,
